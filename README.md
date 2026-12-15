@@ -41,7 +41,7 @@ It creates a `.venv` folder in the project and installs [sumy](https://github.co
 
 - **A passage** (more than a few words): *Summarize*.
 - **A word or term** (up to eight words): *Define*, or *Explain + related papers*, which explains the concept and lists papers about it that you can open beside the one you're reading.
-- **An author's name**: *Author* shows where they are now, where they were before (marked school or company), what they work on, their paper and citation counts, and links. *Track author* adds them to your track list, and *Find their papers* searches for their work. This uses no AI and works with Summaries off.
+- **An author's name**: *Author* shows where they are now, where they were before (marked school or company), what they work on, their paper and citation counts, and links to their Google Scholar, homepage, Twitter, LinkedIn and GitHub where those are on record. *Track author* adds them to your track list, and *Find their papers* searches for their work. This uses no AI and works with Summaries off.
 
 Math in summaries, definitions and reference cards is typeset (with KaTeX) rather than shown as raw LaTeX.
 
@@ -93,7 +93,7 @@ That makes real Claude calls (about 18), so it uses tokens. The tooltip on the *
 
 - Search results, titles, authors and abstracts: arXiv, Crossref, and (when they aren't rate-limiting) Semantic Scholar and OpenAlex. Without a key OpenAlex allows roughly a hundred searches a day, so it is only asked when you press Enter. Only citation text, titles, search terms and paper IDs are sent to them.
 - No-AI definitions and explanations: Wiktionary and Wikipedia. Only the highlighted term is sent.
-- Author profiles: OpenAlex for affiliations, topics and counts, and the author's own ORCID record for a homepage, Twitter or Google Scholar link when they listed one. OpenAlex infers affiliations from papers, so they can lag or be wrong. When no profile link is on record the card offers a search instead, drawn with a dashed border. Without a key OpenAlex allows roughly a hundred lookups a day.
+- Author profiles: OpenAlex for affiliations, topics and counts. Profile links (Google Scholar, homepage, Twitter, LinkedIn, GitHub) come from the author's own ORCID record and from their Wikidata entry, and only when that entry carries the same ORCID, so a namesake's profiles are never shown. OpenAlex infers affiliations from papers, so they can lag or be wrong. When no Google Scholar, LinkedIn or homepage link is on record the card offers a search instead, drawn with a dashed border. Without a key OpenAlex allows roughly a hundred lookups a day.
 - Nicknames, written summaries, definitions and topic titles: Claude, when **Summaries** is set to Claude. When no abstract could be found a card says its summary is from memory, which is worth double-checking.
 
 ## What is stored, and where

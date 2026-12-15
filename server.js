@@ -296,7 +296,8 @@ const routes = {
     };
     if (input.name.length < 3) return sendJson(res, 400, { error: "Highlight an author's name." });
     try {
-      const profile = await cached("author", input, () => lookupAuthor(input), { keep: (p) => p.found });
+      // "author2": profiles saved before LinkedIn and Wikidata links were added are not reused.
+      const profile = await cached("author2", input, () => lookupAuthor(input), { keep: (p) => p.found });
       sendJson(res, 200, { ...profile, tracked: getHistory().authors.some((a) => a.id === profile.id) });
     } catch (err) {
       console.error("[author]", err.message);
