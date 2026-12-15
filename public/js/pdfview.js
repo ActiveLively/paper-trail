@@ -1,0 +1,390 @@
+// A paper rendered from a PDF with pdf.js.
+//
+// PDFs made with LaTeX carry link annotations for citations, figures and
+// sections. Each one points at a "destination" (a page and a position); to
+// describe a link we read the text that sits at its destination.
+
+import { h, squish, truncate } from "./util.js";
+import { guessTitle, stripLabel } from "./citation.js";
+
+const VENDOR = "/vendor/pdfjs";
+
+let libsPromise;
+function loadLibs() {
+  libsPromise ??= (async () => {
+    const pdfjsLib = await import(`${VENDOR}/build/pdf.mjs`);
+    pdfjsLib.GlobalWorkerOptions.workerSrc = `${VENDOR}/build/pdf.worker.mjs`;
+    globalThis.pdfjsLib = pdfjsLib; // the viewer module reads it from here
+    const viewer = await import(`${VENDOR}/web/pdf_viewer.mjs`);
+    return { pdfjsLib, viewer };
+  })();
+  return libsPromise;
+}
+
+// ---------------------------------------------------------------- document index
+
+// hyperref names its destinations after what they label.
+const NAME_KINDS = [
+  [/^cite\./i, "citation"],
+  [/^(sub)*section\*?\.|^chapter|^appendix|^part\.|^paragraph/i, "Section"],
+  [/^(sub)?figure/i, "Figure"],
+  [/^(sub)?table/i, "Table"],
+  [/^equation|^AMS\./i, "Equation"],
+  [/^H?footnote/i, "Footnote"],
+  [/^(theorem|lemma|proposition|corollary|definition|remark|assumption|claim|example|thm|lem|prop|cor|defn?)\b/i, "Statement"],
+  [/^algorithm|^ALC@|^lst(listing|number)/i, "Algorithm"],
+  [/^page\./i, "Page"],
+  [/^item\./i, "List item"],
+];
+
+const kindFromName = (name) => NAME_KINDS.find(([re]) => re.test(name))?.[1] || null;
+
+function looksLikeReference(text) {
+  const head = text.slice(0, 320);
+  if (/^\s*(\[[^\]]{1,24}\]|\d{1,3}\.\s)/.test(head) && /\b(19|20)\d{2}\b/.test(head)) return true;
+  return /\b(19|20)\d{2}\b/.test(head) && /^[\p{Lu}][\p{L}'’-]+(,| [\p{Lu}]\.| and | et al)/u.test(head);
+}
+
+class PdfIndex {
+  constructor(pdf) {
+    this.pdf = pdf;
+    this.textCache = new Map();
+    this.annotCache = new Map();
+    this.destsPromise = null;
+  }
+
+  /** Text runs of a page in reading order, in PDF coordinates. */
+  items(pageIndex) {
+    if (!this.textCache.has(pageIndex)) {
+      this.textCache.set(pageIndex, (async () => {
+        const page = await this.pdf.getPage(pageIndex + 1);
+        const content = await page.getTextContent();
+        return content.items
+          .filter((i) => typeof i.str === "string" && (i.str.trim() || i.hasEOL))
+          .map((i) => ({ str: i.str, x: i.transform[4], y: i.transform[5], h: i.height || Math.abs(i.transform[3]) || 10, eol: Boolean(i.hasEOL) }));
+      })());
+    }
+    return this.textCache.get(pageIndex);
+  }
+
+  annotations(pageNumber) {
+    if (!this.annotCache.has(pageNumber)) {
+      this.annotCache.set(pageNumber, (async () => {
+        const page = await this.pdf.getPage(pageNumber);
+        return new Map((await page.getAnnotations()).map((a) => [a.id, a]));
+      })());
+    }
+    return this.annotCache.get(pageNumber);
+  }
+
+  static position(explicit) {
+    const [, fit, ...args] = explicit;
+    switch (fit?.name) {
+      case "XYZ": return { x: args[0] ?? null, y: args[1] ?? null };
+      case "FitH": case "FitBH": return { x: null, y: args[0] ?? null };
+      case "FitV": case "FitBV": return { x: args[0] ?? null, y: null };
+      case "FitR": return { x: args[0] ?? null, y: args[3] ?? null };
+      default: return { x: null, y: null };
+    }
+  }
+
+  /** Destination -> {pageIndex, x, y, ref}. */
+  async resolve(dest) {
+    const explicit = typeof dest === "string" ? await this.pdf.getDestination(dest) : dest;
+    if (!Array.isArray(explicit) || explicit[0] == null) return null;
+    const ref = explicit[0];
+    const pageIndex = typeof ref === "object" ? await this.pdf.getPageIndex(ref) : Number(ref);
+    return { pageIndex, ref, ...PdfIndex.position(explicit) };
+  }
+
+  /** Positions of the other citation targets on the same page: where neighbouring entries start. */
+  async neighbours(loc, name) {
+    if (!name || typeof loc.ref !== "object") return [];
+    this.destsPromise ??= this.pdf.getDestinations().catch(() => ({}));
+    const all = (await this.destsPromise) || {};
+    const prefix = name.slice(0, name.indexOf(".") + 1);
+    const out = [];
+    for (const [other, explicit] of Object.entries(all)) {
+      if (other === name || !other.startsWith(prefix) || !Array.isArray(explicit)) continue;
+      const ref = explicit[0];
+      if (typeof ref !== "object" || ref?.num !== loc.ref.num || ref?.gen !== loc.ref.gen) continue;
+      out.push(PdfIndex.position(explicit));
+    }
+    return out;
+  }
+
+  /** Index of the text run that starts at a destination. */
+  static startIndex(items, { x, y }) {
+    if (y == null) return 0;
+    // Destinations sit at the top-left of what they label: the text starts just
+    // below and just right of them. Look there first, so a line at the same
+    // height in the other column isn't mistaken for it; then anywhere to the right.
+    for (const near of [true, false]) {
+      let best = -1;
+      let bestScore = Infinity;
+      for (let i = 0; i < items.length; i++) {
+        const dy = y - items[i].y;
+        if (dy < -3 || (near && dy > 40)) continue;
+        const dx = x == null ? items[i].x : items[i].x - x;
+        if (x != null && (dx < -8 || (near && dx > 45))) continue;
+        const score = dy + 0.02 * dx;
+        if (score < bestScore) {
+          bestScore = score;
+          best = i;
+        }
+      }
+      if (best >= 0) return best;
+    }
+    return -1;
+  }
+
+  /** The text that begins at a destination. */
+  async textAt(loc, { cap, stops = [] }) {
+    const items = await this.items(loc.pageIndex);
+    const start = PdfIndex.startIndex(items, loc);
+    if (start < 0) return "";
+    const stopAt = new Set(stops.map((s) => PdfIndex.startIndex(items, s)).filter((i) => i > start));
+
+    let text = "";
+    let prev = null;
+    let lineGap = null;
+    for (let i = start; i < items.length; i++) {
+      const item = items[i];
+      if (stopAt.has(i) || text.length > cap) break;
+      if (prev) {
+        const newLine = prev.eol || Math.abs(item.y - prev.y) > prev.h * 0.6;
+        if (newLine) {
+          const gap = prev.y - item.y;
+          // Without known neighbours, fall back on layout: a new "[12]" label or a paragraph-sized gap ends the entry.
+          if (!stopAt.size && i > start + 1) {
+            if (/^\s*\[\d{1,3}\]/.test(item.str)) break;
+            if (lineGap && gap > lineGap * 1.75) break;
+          }
+          if (gap > 0 && gap < 40) lineGap = lineGap ? Math.min(lineGap, gap) : gap;
+          if (/[\p{L}]-$/u.test(text) && /^[\p{Ll}]/u.test(item.str)) text = text.slice(0, -1);
+          else text += " ";
+        }
+      }
+      text += item.str;
+      prev = item;
+    }
+    return squish(text);
+  }
+}
+
+/** Title from the PDF's metadata, or failing that the largest text on page one. */
+async function findTitle(pdf, index) {
+  try {
+    const title = squish((await pdf.getMetadata())?.info?.Title);
+    if (title.length >= 8 && !/\.(dvi|tex|docx?|pdf|indd)$|^microsoft word|^untitled|^paper\s*\d*$/i.test(title)) return title;
+  } catch { /* fall through */ }
+  const items = (await index.items(0)).filter((i) => i.str.trim().length > 1);
+  if (!items.length) return "";
+  const biggest = Math.max(...items.map((i) => i.h));
+  const title = squish(items.filter((i) => i.h >= biggest * 0.93).map((i) => i.str).join(" "));
+  return title.length >= 6 && title.length <= 260 ? title : "";
+}
+
+/** Load a PDF once per pane; split views share the result. */
+export async function loadPdf(paper) {
+  const { pdfjsLib } = await loadLibs();
+  const task = pdfjsLib.getDocument({
+    url: paper.pdf,
+    cMapUrl: `${VENDOR}/cmaps/`,
+    standardFontDataUrl: `${VENDOR}/standard_fonts/`,
+    wasmUrl: `${VENDOR}/wasm/`,
+    iccUrl: `${VENDOR}/iccs/`,
+  });
+  const pdf = await task.promise;
+  const index = new PdfIndex(pdf);
+  return { pdf, index, title: await findTitle(pdf, index), destroy: () => task.destroy() };
+}
+
+// ---------------------------------------------------------------- view
+
+export class PdfView {
+  /**
+   * @param loaded from loadPdf()
+   * @param hooks  interaction callbacks from the app
+   */
+  constructor(loaded, hooks) {
+    this.pdf = loaded.pdf;
+    this.index = loaded.index;
+    this.hooks = hooks;
+    this.viewerEl = h("div", { class: "pdfViewer" });
+    this.scroller = h("div", { class: "pdf-scroller", tabindex: "0" }, this.viewerEl);
+    this.el = h("div", { class: "view pdf" }, this.scroller);
+    this.ready = new Promise((resolve) => (this.resolveReady = resolve));
+    this.cleanup = [];
+    this.zoom = 1;
+  }
+
+  /** Call once this.el is in the page: pdf.js needs to measure its container. */
+  async start() {
+    const { viewer: V } = await loadLibs();
+    this.eventBus = new V.EventBus();
+    this.linkService = new V.PDFLinkService({ eventBus: this.eventBus });
+    this.viewer = new V.PDFViewer({
+      container: this.scroller,
+      viewer: this.viewerEl,
+      eventBus: this.eventBus,
+      linkService: this.linkService,
+      textLayerMode: 1,
+    });
+    this.linkService.setViewer(this.viewer);
+    this.eventBus.on("pagesinit", () => {
+      this.#applyScale();
+      this.resolveReady();
+    });
+    this.viewer.setDocument(this.pdf);
+    this.linkService.setDocument(this.pdf, null);
+
+    // Keep pages fitted to the pane as it is resized.
+    let width = this.scroller.clientWidth;
+    let timer = 0;
+    const observer = new ResizeObserver(() => {
+      if (Math.abs(this.scroller.clientWidth - width) < 4) return;
+      width = this.scroller.clientWidth;
+      clearTimeout(timer);
+      timer = setTimeout(() => this.#applyScale(), 120);
+    });
+    observer.observe(this.scroller);
+    this.cleanup.push(() => observer.disconnect());
+
+    this.#attach();
+    return this.ready;
+  }
+
+  #attach() {
+    const root = this.scroller;
+    const linkOf = (e) => e.target.closest?.(".annotationLayer a");
+    const rectFn = (a) => () => a.getBoundingClientRect();
+    let hovered = null;
+
+    root.addEventListener("mouseover", (e) => {
+      const a = linkOf(e);
+      if (!a || a === hovered || e.buttons) return; // e.buttons: a selection is being dragged
+      hovered = a;
+      this.hooks.linkEnter(this, a, rectFn(a), () => this.#describe(a));
+    });
+    root.addEventListener("mouseout", (e) => {
+      if (!hovered || hovered.contains(e.relatedTarget)) return;
+      this.hooks.linkLeave(this, hovered);
+      hovered = null;
+    });
+    // Capture phase, so pdf.js's own navigation on the link doesn't run first.
+    root.addEventListener("click", (e) => {
+      const a = linkOf(e);
+      if (!a) return;
+      e.preventDefault();
+      e.stopPropagation();
+      this.hooks.linkClick(this, a, rectFn(a), () => this.#describe(a));
+    }, true);
+    root.addEventListener("pointerdown", (e) => {
+      if (!linkOf(e)) this.hooks.pressed(this);
+    });
+    root.addEventListener("scroll", () => this.hooks.scrolled(this), { passive: true });
+    // A trackpad pinch (and Ctrl/Cmd + scroll) arrives as a wheel event with a modifier.
+    root.addEventListener("wheel", (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      this.hooks.zoomBy(this, Math.exp(-e.deltaY * 0.01));
+    }, { passive: false });
+
+    const reportSelection = () => {
+      const sel = document.getSelection();
+      const inside = sel && sel.rangeCount && !sel.isCollapsed && root.contains(sel.anchorNode);
+      if (!inside) return this.hooks.selection(this, null);
+      // Text-layer lines end in hard breaks; rejoin hyphenated words and lines.
+      const text = sel.toString().replace(/([\p{L}])-\n(?=[\p{Ll}])/gu, "$1").replace(/\s*\n\s*/g, " ").trim();
+      if (text.length < 2) return this.hooks.selection(this, null);
+      this.hooks.selection(this, {
+        text,
+        rectFn: () => {
+          const rects = sel.rangeCount ? sel.getRangeAt(0).getClientRects() : [];
+          return rects[rects.length - 1] || null;
+        },
+      });
+    };
+    root.addEventListener("mouseup", () => setTimeout(reportSelection, 0));
+    const onSelectionChange = () => {
+      const sel = document.getSelection();
+      if (!sel || sel.isCollapsed) this.hooks.selection(this, null);
+    };
+    document.addEventListener("selectionchange", onSelectionChange);
+    this.cleanup.push(() => document.removeEventListener("selectionchange", onSelectionChange));
+  }
+
+  async #describe(a) {
+    const section = a.closest("section[data-annotation-id]");
+    const pageNumber = Number(a.closest(".page")?.dataset.pageNumber);
+    const annot = section && pageNumber ? (await this.index.annotations(pageNumber)).get(section.dataset.annotationId) : null;
+
+    const href = a.getAttribute("href") || "";
+    const url = annot?.url || annot?.unsafeUrl || (/^https?:\/\//i.test(href) ? href : null);
+    if (url) return { type: "external", url, text: "" };
+
+    const dest = annot?.dest;
+    if (!dest) return null;
+    const loc = await this.index.resolve(dest);
+    if (!loc) return null;
+
+    const name = typeof dest === "string" ? dest : "";
+    let kind = kindFromName(name);
+    const jump = () => {
+      const from = this.scrollTop;
+      this.goTo(dest);
+      setTimeout(() => Math.abs(this.scrollTop - from) > 200 && this.hooks.jumped(this, from), 60);
+    };
+
+    if (kind === "Page") return { type: "internal", kind: "Page", label: `Page ${loc.pageIndex + 1}`, jump, locator: dest };
+
+    const stops = kind === "citation" ? await this.index.neighbours(loc, name) : [];
+    const raw = await this.index.textAt(loc, { cap: 900, stops });
+    if (!kind) kind = looksLikeReference(raw) ? "citation" : "In this paper";
+
+    if (kind === "citation") {
+      const tag = raw.match(/^\[([^\]]{1,24})\]/)?.[0] || (raw.match(/^(\d{1,3})\.\s/) ? `[${raw.match(/^(\d{1,3})\./)[1]}]` : "");
+      const citation = stripLabel(raw);
+      return {
+        type: "citation",
+        label: tag,
+        citation,
+        titleGuess: guessTitle(citation),
+        urls: citation.match(/https?:\/\/[^\s<>"]+/g)?.map((u) => u.replace(/[.,;)\]]+$/, "")) || [],
+        context: "",
+        jump,
+        locator: dest,
+      };
+    }
+    // Text inside a figure comes before its caption; start the preview at the caption.
+    const caption = kind === "Figure" || kind === "Table" ? raw.search(/\b(Figure|Fig\.|Table)\s*\d+\s*[:.]/) : -1;
+    return { type: "internal", kind, label: "", text: truncate(caption > 0 ? raw.slice(caption) : raw, 420), jump, locator: dest };
+  }
+
+  get scrollTop() { return this.scroller.scrollTop; }
+  set scrollTop(y) { this.scroller.scrollTop = y; }
+
+  /** Pages are sized relative to "fits the pane's width". */
+  #applyScale() {
+    if (!this.viewer) return;
+    this.viewer.currentScaleValue = "page-width";
+    if (this.zoom !== 1) this.viewer.currentScale = this.viewer.currentScale * this.zoom;
+  }
+
+  setZoom(z) {
+    this.zoom = z;
+    this.#applyScale();
+  }
+
+  /** Scroll to a destination taken from a link in this document. */
+  goTo(dest) {
+    this.linkService?.goToDestination(dest);
+  }
+
+  destroy() {
+    for (const fn of this.cleanup) fn();
+    this.viewer?.setDocument(null);
+    this.el.remove();
+  }
+}

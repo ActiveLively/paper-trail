@@ -1,0 +1,345 @@
+// Paper Trail — local server. Serves the reader UI and does the three things a
+// browser page can't: fetch papers from other sites, look references up, and
+// talk to Claude.
+
+import http from "node:http";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+import { fetchPaper, getPdfBytes, PaperError } from "./lib/papers.js";
+import { resolveReference } from "./lib/refs.js";
+import { aiStatus, aiUsage, brief, summarize, concept, definition, topics, NoAiError } from "./lib/ai.js";
+import { lookupConcept, defineTerm } from "./lib/concept.js";
+import { extractive, extractiveStatus, NoExtractiveError, MAX_EXTRACTIVE_CHARS } from "./lib/extractive.js";
+import { getHistory, recordSearch, recordSummary, recordHighlight, removeHistory } from "./lib/history.js";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const PUBLIC_DIR = path.join(here, "public");
+const PDFJS_DIR = path.join(here, "node_modules", "pdfjs-dist");
+const CACHE_FILE = path.join(here, ".cache", "lookups.json");
+const PORT = Number(process.env.PORT) || 4173;
+const HOST = "127.0.0.1";
+const MAX_SELECTION_CHARS = 400_000;
+
+const MIME = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".gif": "image/gif",
+  ".wasm": "application/wasm",
+  ".map": "application/json",
+  ".bcmap": "application/octet-stream",
+  ".pfb": "application/octet-stream",
+  ".ttf": "font/ttf",
+  ".icc": "application/octet-stream",
+};
+
+// ---------------------------------------------------------------- lookup cache (survives restarts)
+
+let cache = {};
+try {
+  cache = JSON.parse(fs.readFileSync(CACHE_FILE, "utf8"));
+} catch {
+  cache = {};
+}
+let saveTimer = null;
+function saveCacheSoon() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(async () => {
+    try {
+      await fsp.mkdir(path.dirname(CACHE_FILE), { recursive: true });
+      await fsp.writeFile(CACHE_FILE, JSON.stringify(cache));
+    } catch (err) {
+      console.warn("[cache] could not save:", err.message);
+    }
+  }, 1500);
+}
+
+const inFlight = new Map();
+/** Run `work` once per key; remember successful results. */
+async function cached(kind, payload, work, { keep = () => true } = {}) {
+  const key = `${kind}:${crypto.createHash("sha1").update(JSON.stringify(payload)).digest("hex")}`;
+  if (cache[key]) return cache[key];
+  if (inFlight.has(key)) return inFlight.get(key);
+  const promise = (async () => {
+    try {
+      const value = await work();
+      if (keep(value)) {
+        cache[key] = value;
+        saveCacheSoon();
+      }
+      return value;
+    } finally {
+      inFlight.delete(key);
+    }
+  })();
+  inFlight.set(key, promise);
+  return promise;
+}
+
+/** What the page sends about a highlighted term. */
+const termInput = (body) => ({
+  concept: String(body.concept || "").replace(/\s+/g, " ").trim().slice(0, 120),
+  context: String(body.context || "").replace(/\s+/g, " ").trim().slice(0, 600),
+  paperTitle: String(body.paperTitle || "").slice(0, 400),
+  about: String(body.about || "").replace(/\s+/g, " ").trim().slice(0, 700),
+  useClaude: body.mode === "claude",
+});
+
+const resolveCached = (input) => cached("ref", input, () => resolveReference(input), { keep: (r) => r.found });
+
+// ---------------------------------------------------------------- http helpers
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(body));
+}
+
+async function readJson(req, limit = 2_000_000) {
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > limit) throw Object.assign(new Error("Request too large."), { status: 413 });
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+  } catch {
+    throw Object.assign(new Error("Invalid JSON."), { status: 400 });
+  }
+}
+
+async function serveFile(res, root, relPath) {
+  const file = path.normalize(path.join(root, relPath));
+  if (file !== root && !file.startsWith(root + path.sep)) return sendJson(res, 403, { error: "Forbidden" });
+  try {
+    const stat = await fsp.stat(file);
+    if (!stat.isFile()) throw new Error("not a file");
+    res.writeHead(200, {
+      "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream",
+      "Content-Length": stat.size,
+      "Cache-Control": root === PDFJS_DIR ? "public, max-age=86400" : "no-cache",
+    });
+    fs.createReadStream(file).pipe(res);
+  } catch {
+    sendJson(res, 404, { error: "Not found" });
+  }
+}
+
+// ---------------------------------------------------------------- routes
+
+const routes = {
+  "GET /api/status": async (req, res) => sendJson(res, 200, { ai: aiStatus(), extractive: await extractiveStatus(), usage: aiUsage() }),
+
+  "GET /api/paper": async (req, res, url) => {
+    try {
+      sendJson(res, 200, await fetchPaper(url.searchParams.get("url")));
+    } catch (err) {
+      if (!(err instanceof PaperError)) console.error("[paper]", err);
+      sendJson(res, 502, {
+        error: err instanceof PaperError ? err.message : "Something went wrong while fetching that paper.",
+        openUrl: err.openUrl || null,
+      });
+    }
+  },
+
+  "GET /api/pdf": async (req, res, url) => {
+    try {
+      const buf = await getPdfBytes(url.searchParams.get("url"));
+      res.writeHead(200, { "Content-Type": "application/pdf", "Content-Length": buf.length, "Cache-Control": "private, max-age=3600" });
+      res.end(buf);
+    } catch (err) {
+      sendJson(res, 502, { error: err instanceof PaperError ? err.message : "Could not fetch that PDF." });
+    }
+  },
+
+  // Citation text / link -> paper metadata.
+  "POST /api/ref": async (req, res) => {
+    const body = await readJson(req);
+    const input = {
+      citation: String(body.citation || "").slice(0, 2000),
+      titleGuess: String(body.titleGuess || "").slice(0, 400),
+      urls: Array.isArray(body.urls) ? body.urls.slice(0, 6).map(String) : [],
+    };
+    sendJson(res, 200, await resolveCached(input));
+  },
+
+  // Paper metadata -> nickname + short summary.
+  "POST /api/brief": async (req, res) => {
+    const body = await readJson(req);
+    const ref = {
+      citation: String(body.citation || "").slice(0, 2000),
+      context: String(body.context || "").slice(0, 600),
+      title: String(body.title || "").slice(0, 400),
+      authors: Array.isArray(body.authors) ? body.authors.slice(0, 8).map(String) : [],
+      venue: body.venue ? String(body.venue).slice(0, 200) : "",
+      year: body.year || "",
+      abstract: String(body.abstract || "").slice(0, 6000),
+      tldr: String(body.tldr || "").slice(0, 1000),
+    };
+    if (!ref.citation && !ref.title) return sendJson(res, 400, { error: "Nothing to summarize." });
+    try {
+      // The surrounding sentence varies per citation site; keep it out of the cache key.
+      const { context, ...keyed } = ref;
+      sendJson(res, 200, await cached("brief", keyed, () => brief(ref)));
+    } catch (err) {
+      if (err instanceof NoAiError) return sendJson(res, 503, { error: err.message, code: "no-ai" });
+      console.error("[brief]", err.message);
+      sendJson(res, 502, { error: err.message });
+    }
+  },
+
+  // Highlighted concept -> explanation, then related papers (two JSON lines, as each is ready).
+  "POST /api/concept": async (req, res) => {
+    const input = termInput(await readJson(req));
+    if (input.concept.length < 2) return sendJson(res, 400, { error: "Highlight a term to look up." });
+    if (input.useClaude && !aiStatus().backend) return sendJson(res, 503, { error: new NoAiError().message, code: "no-ai" });
+
+    res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
+    const emit = (event) => res.write(`${JSON.stringify(event)}\n`);
+    // Claude's answer for a term is reused; the surrounding sentence varies, so it stays out of the key.
+    const ask = (q) => cached("concept", { concept: q.concept.toLowerCase(), paperTitle: q.paperTitle }, () => concept(q));
+    try {
+      await lookupConcept(input, emit, { resolve: resolveCached, ask });
+    } catch (err) {
+      console.error("[concept]", err.message);
+      emit({ type: "error", error: err.message });
+    }
+    res.end();
+  },
+
+  // Highlighted word or term -> a definition.
+  "POST /api/define": async (req, res) => {
+    const input = termInput(await readJson(req));
+    if (input.concept.length < 2) return sendJson(res, 400, { error: "Highlight a word to define." });
+    try {
+      const ask = (q) => cached("define", { concept: q.concept.toLowerCase(), paperTitle: q.paperTitle, context: q.context }, () => definition(q));
+      sendJson(res, 200, await defineTerm(input, { ask }));
+    } catch (err) {
+      if (err instanceof NoAiError) return sendJson(res, 503, { error: err.message, code: "no-ai" });
+      console.error("[define]", err.message);
+      sendJson(res, 502, { error: err.message });
+    }
+  },
+
+  // Citing paragraphs of one section -> a short title and summary for each.
+  "POST /api/topics": async (req, res) => {
+    const body = await readJson(req);
+    const input = {
+      paperTitle: String(body.paperTitle || "").slice(0, 400),
+      section: String(body.section || "").slice(0, 200),
+      paragraphs: (Array.isArray(body.paragraphs) ? body.paragraphs : []).slice(0, 40).map((p) => String(p).replace(/\s+/g, " ").trim().slice(0, 1800)),
+    };
+    if (!input.paragraphs.length) return sendJson(res, 400, { error: "No paragraphs to describe." });
+    try {
+      sendJson(res, 200, { topics: await cached("topics", input, () => topics(input)) });
+    } catch (err) {
+      if (err instanceof NoAiError) return sendJson(res, 503, { error: err.message, code: "no-ai" });
+      console.error("[topics]", err.message);
+      sendJson(res, 502, { error: err.message });
+    }
+  },
+
+  // Reading history: recent searches and the index of summarized papers.
+  "GET /api/history": async (req, res) => sendJson(res, 200, getHistory()),
+
+  "POST /api/history": async (req, res) => {
+    const body = await readJson(req);
+    if (body.type === "search") recordSearch(body);
+    else if (body.type === "summary") recordSummary(body);
+    else if (body.type === "highlight") recordHighlight(body);
+    else return sendJson(res, 400, { error: "Unknown history entry." });
+    sendJson(res, 200, { ok: true });
+  },
+
+  "DELETE /api/history": async (req, res, url) => {
+    const ok = removeHistory(url.searchParams.get("what"), url.searchParams.get("id"));
+    sendJson(res, ok ? 200 : 400, ok ? getHistory() : { error: "Nothing to remove." });
+  },
+
+  // Highlighted passage -> its key sentences, picked without AI.
+  "POST /api/extract": async (req, res) => {
+    const body = await readJson(req);
+    const text = String(body.text || "").trim();
+    if (text.length < 20) return sendJson(res, 400, { error: "Highlight a little more text to summarize." });
+    if (text.length > MAX_EXTRACTIVE_CHARS) {
+      return sendJson(res, 413, { error: `That selection is ${text.length.toLocaleString()} characters; the extractive summarizer's limit is ${MAX_EXTRACTIVE_CHARS.toLocaleString()}. Highlight a smaller part.` });
+    }
+    try {
+      sendJson(res, 200, await extractive(text));
+    } catch (err) {
+      if (err instanceof NoExtractiveError) return sendJson(res, 503, { error: err.message, code: err.code });
+      console.error("[extract]", err.message);
+      sendJson(res, 502, { error: `The extractive summarizer failed: ${err.message}` });
+    }
+  },
+
+  // Highlighted passage -> streamed summary (plain text chunks).
+  "POST /api/summarize": async (req, res) => {
+    const body = await readJson(req);
+    const text = String(body.text || "").trim();
+    if (text.length < 20) return sendJson(res, 400, { error: "Highlight a little more text to summarize." });
+    if (text.length > MAX_SELECTION_CHARS) {
+      return sendJson(res, 413, { error: `That selection is ${text.length.toLocaleString()} characters; the limit is ${MAX_SELECTION_CHARS.toLocaleString()}. Highlight a smaller part.` });
+    }
+    if (!aiStatus().backend) return sendJson(res, 503, { error: new NoAiError().message, code: "no-ai" });
+
+    const abort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abort.abort();
+    });
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
+    try {
+      await summarize({ text, paperTitle: String(body.paperTitle || "").slice(0, 400) }, (delta) => res.write(delta), abort.signal);
+    } catch (err) {
+      if (!abort.signal.aborted) {
+        console.error("[summarize]", err.message);
+        res.write(`\n\n[error] ${err.message}`);
+      }
+    }
+    res.end();
+  },
+};
+
+const server = http.createServer(async (req, res) => {
+  // Refuse requests that reach this port under another host name (DNS rebinding).
+  const host = (req.headers.host || "").replace(/:\d+$/, "");
+  if (host !== "localhost" && host !== "127.0.0.1") return sendJson(res, 403, { error: "Forbidden" });
+
+  const url = new URL(req.url, `http://${req.headers.host}`);
+  // Writes must come from this app's own pages.
+  if (req.method !== "GET" && req.method !== "HEAD" && req.headers.origin && new URL(req.headers.origin).host !== req.headers.host) {
+    return sendJson(res, 403, { error: "Forbidden" });
+  }
+
+  const route = routes[`${req.method} ${url.pathname}`];
+  try {
+    if (route) return await route(req, res, url);
+    if (req.method !== "GET" && req.method !== "HEAD") return sendJson(res, 405, { error: "Method not allowed" });
+    if (url.pathname.startsWith("/vendor/pdfjs/")) {
+      return await serveFile(res, PDFJS_DIR, decodeURIComponent(url.pathname.slice("/vendor/pdfjs/".length)));
+    }
+    const rel = url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname.slice(1));
+    return await serveFile(res, PUBLIC_DIR, rel);
+  } catch (err) {
+    console.error("[server]", err);
+    if (!res.headersSent) sendJson(res, err.status || 500, { error: err.status ? err.message : "Internal error" });
+    else res.end();
+  }
+});
+
+server.listen(PORT, HOST, async () => {
+  const ai = aiStatus();
+  console.log(`Paper Trail is running at http://localhost:${PORT}`);
+  console.log(ai.backend ? `Claude summaries: ${ai.label}` : `Claude summaries: unavailable (${ai.label})`);
+  const { available } = await extractiveStatus();
+  console.log(available ? "Extractive summaries: ready (sumy LexRank, no AI)" : "Extractive summaries: not set up (run `npm run setup:extractive`)");
+});

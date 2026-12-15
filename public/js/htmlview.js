@@ -1,0 +1,475 @@
+// A paper rendered from HTML (arXiv's HTML edition, ar5iv, or any web page).
+//
+// The page is parsed and cleaned here, then shown in an iframe so its styles
+// can't collide with the app's. Scripts never run: they are removed, and the
+// iframe carries a Content-Security-Policy that blocks them anyway.
+
+import { h, squish, truncate } from "./util.js";
+import { guessTitle, stripLabel } from "./citation.js";
+
+const CSP = "default-src 'none'; img-src * data: blob:; media-src *; style-src * 'unsafe-inline'; font-src * data:";
+
+const READER_CSS = `
+  html { scroll-padding-top: 18px; }
+  body { box-sizing: border-box !important; width: auto !important; margin: 0 auto !important;
+         padding: 26px clamp(16px, 5vw, 40px) 120px !important; max-width: 54rem !important; min-width: 0 !important;
+         background: #fff !important; color: #1b1b1b; overflow-wrap: break-word; }
+  table { max-width: 100%; }
+  figure, .ltx_table, pre { overflow-x: auto; }
+  .ltx_contact { white-space: normal !important; overflow-wrap: anywhere; }
+  img, svg, video { max-width: 100%; height: auto; }
+  a { cursor: pointer; border-radius: 3px; }
+  a:hover { background: #fdf0c4; }
+  ::selection { background: #fbdf85; }
+  .pt-flash { animation: pt-flash 1.8s ease-out; }
+  @keyframes pt-flash { 0%, 35% { background: #fbe69b; box-shadow: 0 0 0 5px #fbe69b; } 100% { background: transparent; box-shadow: 0 0 0 5px transparent; } }
+  /* arXiv / ar5iv page chrome that survives cleaning */
+  .ltx_page_main, .ltx_page_content { display: block !important; margin: 0 !important; padding: 0 !important; max-width: none !important; width: auto !important; }
+  .ltx_document { margin: 0 !important; padding: 0 !important; max-width: none !important; }
+  .ltx_role_affiliationtext, .ltx_dates { font-size: 0.85em; }
+`;
+
+const absolutize = (value, base) => {
+  try {
+    return new URL(value, base).href;
+  } catch {
+    return value;
+  }
+};
+
+/**
+ * Clean a fetched page and build the document the iframe will show.
+ * @returns {{srcdoc: string, head: string, title: string}}
+ */
+export function prepareHtml(paper) {
+  const doc = new DOMParser().parseFromString(paper.html, "text/html");
+  const base = doc.querySelector("base[href]") ? absolutize(doc.querySelector("base[href]").getAttribute("href"), paper.url) : paper.url;
+
+  const title = squish(
+    doc.querySelector(".ltx_title_document")?.textContent ||
+    doc.querySelector('meta[name="citation_title"]')?.getAttribute("content") ||
+    doc.querySelector('meta[property="og:title"]')?.getAttribute("content") ||
+    doc.title ||
+    doc.querySelector("h1")?.textContent,
+  );
+
+  doc.querySelectorAll("script, noscript, iframe, frame, object, embed, base, form, dialog, template, button, input, select, textarea, meta, link:not([rel~='stylesheet'])").forEach((n) => n.remove());
+
+  // arXiv and ar5iv wrap the paper in site navigation; keep just the paper.
+  const article = doc.querySelector("article.ltx_document") || doc.querySelector(".ltx_page_main");
+  if (article) {
+    doc.body.replaceChildren(article);
+    doc.body.removeAttribute("class");
+    article.querySelectorAll(".ltx_page_footer, .ltx_page_logo, .ltx_page_navbar, nav.ltx_TOC").forEach((n) => n.remove());
+  } else {
+    // Other sites: if one <article>/<main> holds most of the page's text, show
+    // only that and leave the site's menus and sidebars behind.
+    const total = doc.body.textContent.length;
+    const main = [...doc.querySelectorAll("article, main, [role='main']")].sort((a, b) => b.textContent.length - a.textContent.length)[0];
+    if (main && main.textContent.length >= total * 0.5) {
+      doc.body.replaceChildren(main);
+      doc.body.removeAttribute("class");
+    }
+  }
+
+  for (const el of doc.querySelectorAll("*")) {
+    for (const attr of [...el.attributes]) {
+      const name = attr.name.toLowerCase();
+      const value = attr.value.trim();
+      if (name.startsWith("on") || name === "target" || name === "ping") el.removeAttribute(attr.name);
+      else if (/^(javascript|vbscript|data:text\/html)/i.test(value) && ["href", "src", "xlink:href", "action", "formaction"].includes(name)) el.removeAttribute(attr.name);
+      else if ((name === "href" || name === "xlink:href") && !value.startsWith("#")) el.setAttribute(attr.name, absolutize(value, base));
+      else if (name === "src" || name === "poster") el.setAttribute(attr.name, absolutize(value, base));
+      else if (name === "srcset") {
+        el.setAttribute("srcset", value.split(",").map((part) => {
+          const [url, ...rest] = part.trim().split(/\s+/);
+          return [absolutize(url, base), ...rest].join(" ");
+        }).join(", "));
+      }
+    }
+    // Lazy-loaded images never load without the site's scripts.
+    if (el.tagName === "IMG" && !el.getAttribute("src")) {
+      const lazy = el.getAttribute("data-src") || el.getAttribute("data-original") || el.getAttribute("data-lazy-src");
+      if (lazy) el.setAttribute("src", absolutize(lazy, base));
+    }
+  }
+
+  const styles = [...doc.querySelectorAll("link[rel~='stylesheet'], style")].map((n) => n.outerHTML).join("\n");
+  const head = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${CSP}">${styles}<style>${READER_CSS}</style>`;
+  const bodyAttrs = doc.body.className ? ` class="${doc.body.className.replace(/"/g, "")}"` : "";
+  const srcdoc = `<!doctype html><html lang="en"><head>${head}</head><body${bodyAttrs}>${doc.body.innerHTML}</body></html>`;
+  return { srcdoc, head, title };
+}
+
+// ---------------------------------------------------------------- reading links
+
+const BIB_ENTRY = [
+  ".ltx_bibitem", "[role='doc-biblioentry']", ".csl-entry", ".c-article-references__item", ".references li", ".reference",
+  "li[id^='bib' i]", "li[id^='ref' i]", "li[id^='cite' i]", "li[id^='CR' i]", "li[id*='-ref-' i]",
+  "div[id^='bib' i]", "div[id^='ref-' i]", "p[id^='ref-' i]",
+].join(", ");
+
+function bibEntryFor(target) {
+  const entry = target.closest(BIB_ENTRY);
+  if (!entry) return null;
+  const length = squish(entry.textContent).length;
+  return length >= 15 && length <= 2500 ? entry : null;
+}
+
+/** The text around a link, for telling Claude why the paper is being cited. */
+function contextAround(a) {
+  const block = a.closest("p, li, td, figcaption, div");
+  if (!block) return "";
+  const range = a.ownerDocument.createRange();
+  range.setStart(block, 0);
+  range.setEndBefore(a);
+  const before = squish(range.toString()).slice(-260);
+  range.setStartAfter(a);
+  range.setEnd(block, block.childNodes.length);
+  const after = squish(range.toString()).slice(0, 140);
+  return `${before} [THIS CITATION] ${after}`;
+}
+
+const INTERNAL_KINDS = [
+  ["figure.ltx_table, .ltx_table", "Table"],
+  ["figure, .ltx_figure, .figure", "Figure"],
+  [".ltx_equation, .ltx_equationgroup, .ltx_eqn_row, .ltx_eqn_table, .equation", "Equation"],
+  [".ltx_note, .footnote, [role='doc-footnote']", "Footnote"],
+  [".ltx_theorem, .ltx_proof", "Statement"],
+  [".ltx_float, .ltx_listing", "Listing"],
+  ["section, .ltx_section, .ltx_subsection, .ltx_appendix, .ltx_paragraph", "Section"],
+];
+
+/** Text of a selection with math as TeX and block breaks preserved. */
+function selectionText(range) {
+  const frag = range.cloneContents();
+  frag.querySelectorAll("math").forEach((m) => m.replaceWith(` $${m.getAttribute("alttext") || m.textContent}$ `));
+  frag.querySelectorAll("annotation, annotation-xml, .ltx_tag_note, style").forEach((n) => n.remove());
+  frag.querySelectorAll("p, div, li, tr, h1, h2, h3, h4, h5, h6, figcaption, br, section").forEach((n) => n.append("\n"));
+  return frag.textContent.replace(/[ \t ]+/g, " ").replace(/\s*\n\s*/g, "\n").trim();
+}
+
+export class HtmlView {
+  /**
+   * @param prepared from prepareHtml()
+   * @param hooks    interaction callbacks from the app
+   */
+  constructor(prepared, hooks) {
+    this.prepared = prepared;
+    this.hooks = hooks;
+    this.frame = h("iframe", { title: prepared.title || "Paper" });
+    this.el = h("div", { class: "view" }, this.frame);
+    this.ready = new Promise((resolve) => {
+      this.frame.addEventListener("load", () => {
+        this.#attach();
+        resolve();
+      }, { once: true });
+    });
+    this.frame.srcdoc = prepared.srcdoc;
+  }
+
+  get doc() { return this.frame.contentDocument; }
+  get win() { return this.frame.contentWindow; }
+
+  /** Convert a rectangle inside the iframe to app-window coordinates. */
+  #toTop(rect) {
+    const f = this.frame.getBoundingClientRect();
+    return new DOMRect(rect.left + f.left, rect.top + f.top, rect.width, rect.height);
+  }
+
+  /** The part of a (possibly line-wrapped) link under the pointer. */
+  #rectFn(a, x, y) {
+    const pick = () => {
+      const rects = [...a.getClientRects()];
+      return rects.find((r) => x >= r.left - 2 && x <= r.right + 2 && y >= r.top - 2 && y <= r.bottom + 2) || rects[0] || a.getBoundingClientRect();
+    };
+    // Remember which fragment was hit, then track it as the page moves.
+    const index = Math.max(0, [...a.getClientRects()].indexOf(pick()));
+    return () => this.#toTop(a.getClientRects()[index] || a.getBoundingClientRect());
+  }
+
+  #attach() {
+    const doc = this.doc;
+    const linkOf = (e) => e.target.closest?.("a[href]");
+    let hovered = null;
+
+    doc.addEventListener("mouseover", (e) => {
+      const a = linkOf(e);
+      if (!a || a === hovered || e.buttons) return; // e.buttons: a selection is being dragged
+      hovered = a;
+      this.hooks.linkEnter(this, a, this.#rectFn(a, e.clientX, e.clientY), () => this.#describe(a));
+    });
+    doc.addEventListener("mouseout", (e) => {
+      if (!hovered || hovered.contains(e.relatedTarget)) return;
+      this.hooks.linkLeave(this, hovered);
+      hovered = null;
+    });
+    doc.addEventListener("click", (e) => {
+      const a = linkOf(e);
+      if (!a) return;
+      e.preventDefault();
+      this.hooks.linkClick(this, a, this.#rectFn(a, e.clientX, e.clientY), () => this.#describe(a));
+    });
+    doc.addEventListener("pointerdown", (e) => {
+      if (!linkOf(e)) this.hooks.pressed(this);
+    });
+    doc.addEventListener("keydown", (e) => e.key === "Escape" && this.hooks.escape());
+    this.win.addEventListener("scroll", () => this.hooks.scrolled(this), { passive: true });
+    // A trackpad pinch (and Ctrl/Cmd + scroll) arrives as a wheel event with a modifier.
+    // Zoom this paper instead of letting the browser zoom the whole app.
+    doc.addEventListener("wheel", (e) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      this.hooks.zoomBy(this, Math.exp(-e.deltaY * 0.01));
+    }, { passive: false });
+
+    const reportSelection = () => {
+      const sel = this.win.getSelection();
+      if (!sel || sel.isCollapsed || !sel.rangeCount) return this.hooks.selection(this, null);
+      const range = sel.getRangeAt(0);
+      const text = selectionText(range);
+      if (text.length < 2) return this.hooks.selection(this, null);
+      const block = (range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement)?.closest("p, li, td, figcaption, div");
+      this.hooks.selection(this, {
+        text,
+        // For looking up a highlighted term: where it appears, and what the paper is about.
+        context: squish(block?.textContent).slice(0, 500),
+        about: squish(doc.querySelector(".ltx_abstract, #abstract, .abstract, [class*='abstract' i]")?.textContent).slice(0, 600),
+        rectFn: () => {
+          const rects = sel.rangeCount ? sel.getRangeAt(0).getClientRects() : [];
+          const last = rects[rects.length - 1];
+          return last ? this.#toTop(last) : null;
+        },
+      });
+    };
+    doc.addEventListener("mouseup", () => setTimeout(reportSelection, 0));
+    doc.addEventListener("keyup", (e) => e.shiftKey && reportSelection());
+    doc.addEventListener("selectionchange", () => {
+      if (this.win.getSelection()?.isCollapsed) this.hooks.selection(this, null);
+    });
+  }
+
+  #targetOf(a) {
+    const raw = a.getAttribute("href") || "";
+    if (!raw.startsWith("#") || raw.length < 2) return null;
+    let id = raw.slice(1);
+    try {
+      id = decodeURIComponent(id);
+    } catch { /* keep as written */ }
+    return this.doc.getElementById(id) || this.doc.querySelector(`a[name="${CSS.escape(id)}"]`);
+  }
+
+  /** Work out what a link points at. Returns null for links that go nowhere. */
+  #describe(a) {
+    const raw = a.getAttribute("href") || "";
+    const text = squish(a.textContent);
+
+    if (raw.startsWith("#")) {
+      const target = this.#targetOf(a);
+      if (!target) return null;
+      const entry = bibEntryFor(target);
+      if (entry) return this.#describeCitation(a, entry, text);
+      return this.#describeInternal(a, target, text);
+    }
+    if (/^https?:\/\//i.test(raw)) return { type: "external", url: a.href, text };
+    return null;
+  }
+
+  #describeCitation(a, entry, text) {
+    const clone = entry.cloneNode(true);
+    clone.querySelectorAll("style, link, .mw-cite-backlink, .c-article-references__links, .ref-links, sup, annotation").forEach((n) => n.remove());
+    const tag = squish(clone.querySelector(".ltx_tag_bibitem, .ltx_tag, .label")?.textContent);
+    clone.querySelectorAll(".ltx_tag").forEach((n) => n.remove());
+    const citation = stripLabel(clone.textContent);
+    const blocks = [...clone.querySelectorAll(".ltx_bibblock")].map((b) => squish(b.textContent)).filter(Boolean);
+    const urls = [...entry.querySelectorAll("a[href^='http']")]
+      .map((link) => link.href)
+      .filter((u) => !/scholar\.google|google\.com\/scholar|scholar_lookup|\/servlet\/linkout|pubmed\.ncbi|worldcat/i.test(u));
+    return {
+      type: "citation",
+      label: tag || (/^\d+$/.test(text) ? `[${text}]` : text),
+      citation,
+      titleGuess: guessTitle(citation, blocks),
+      urls,
+      context: contextAround(a),
+      jump: () => this.jumpTo(entry),
+      locator: entry.id || null,
+    };
+  }
+
+  #describeInternal(a, target, text) {
+    let kind = "In this paper";
+    let subject = target;
+    for (const [selector, name] of INTERNAL_KINDS) {
+      const match = target.closest(selector);
+      // Only climb to a container that this anchor actually labels.
+      if (match && (match === target || match.id === target.id || !match.id || target.id.startsWith(match.id))) {
+        kind = name;
+        subject = match;
+        break;
+      }
+    }
+
+    let label = "";
+    let html;
+    if (kind === "Section") {
+      const heading = subject.querySelector("h1, h2, h3, h4, h5, h6, .ltx_title");
+      label = squish(heading?.textContent);
+      // A heading plus the first couple of paragraphs is enough to preview a section.
+      const paras = [...subject.querySelectorAll("p, .ltx_para")].filter((p) => !p.querySelector("p")).slice(0, 2);
+      html = paras.map((p) => p.outerHTML).join("");
+    } else if (kind === "Equation") {
+      const row = subject.closest("table") && subject.tagName !== "TABLE" ? subject.closest("table") : subject;
+      html = row.outerHTML;
+    } else {
+      html = subject.outerHTML;
+    }
+    if (!label) label = kind === "In this paper" ? text : "";
+    if (!squish(subject.textContent) && !subject.querySelector("img, svg, math")) return null;
+
+    return {
+      type: "internal",
+      kind,
+      label,
+      preview: { head: this.prepared.head, html },
+      jump: () => this.jumpTo(target),
+      locator: target.id || null,
+    };
+  }
+
+  // ------------------------------------------------------------ citation map
+
+  /**
+   * How the paper uses its references: sections, the paragraphs in each that cite
+   * other work, and the papers each paragraph cites. Read from the page structure.
+   */
+  citationMap() {
+    const doc = this.doc;
+    const headings = [...doc.querySelectorAll("h1, h2, .ltx_title_abstract, .ltx_title_section, .ltx_title_appendix")]
+      .filter((hd) => !hd.matches(".ltx_title_document, .ltx_title_bibliography") && !hd.closest(".ltx_bibliography, .ltx_authors, nav"));
+    // The section a paragraph belongs to is the last heading before it.
+    const headingBefore = (el) => {
+      let found = null;
+      for (const hd of headings) {
+        if (hd.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING) found = hd;
+        else break;
+      }
+      return found;
+    };
+
+    const sections = new Map(); // heading (or null) -> section
+    const topics = new Map(); // paragraph element -> topic
+    const allEntries = new Set();
+    let totalCitations = 0;
+
+    for (const a of doc.querySelectorAll("a[href^='#']")) {
+      if (a.closest(BIB_ENTRY) || a.closest(".ltx_bibliography, .references, nav")) continue;
+      const target = this.#targetOf(a);
+      const entry = target && bibEntryFor(target);
+      if (!entry) continue;
+      const block = a.closest("p") || a.closest("li, figcaption, td, div");
+      if (!block) continue;
+
+      let topic = topics.get(block);
+      if (!topic) {
+        const heading = headingBefore(block);
+        let section = sections.get(heading);
+        if (!section) {
+          section = { title: heading ? squish(heading.textContent) : "Before the first section", heading, topics: [], entries: new Set() };
+          sections.set(heading, section);
+        }
+        topic = { el: block, links: [], cites: new Map(), section };
+        topics.set(block, topic);
+        section.topics.push(topic);
+      }
+      topic.links.push(a);
+      totalCitations++;
+      allEntries.add(entry);
+      topic.section.entries.add(entry);
+      if (!topic.cites.has(entry)) topic.cites.set(entry, { a, info: this.#describeCitation(a, entry, squish(a.textContent)) });
+    }
+
+    // Readable paragraph text, with a marker at each citation so its sentence can be found.
+    const mark = (i) => `\u0001${i}\u0001`;
+    const unmark = (s) => s.replace(/\u0001\d+\u0001/g, "");
+    const sentenceSplit = /(?<=[.!?])\s+(?=[\u0001\p{Lu}(\[“"])/u;
+    for (const topic of topics.values()) {
+      const clone = topic.el.cloneNode(true);
+      const originals = [...topic.el.querySelectorAll("a")];
+      [...clone.querySelectorAll("a")].forEach((link, i) => {
+        const at = topic.links.indexOf(originals[i]);
+        if (at >= 0) link.before(mark(at));
+      });
+      clone.querySelectorAll("math").forEach((m) => m.replaceWith(` $${m.getAttribute("alttext") || ""}$ `));
+      clone.querySelectorAll("annotation, annotation-xml, style, .ltx_note").forEach((n) => n.remove());
+      const marked = squish(clone.textContent);
+      const sentences = marked.split(sentenceSplit);
+      const noMath = (s) => s.replace(/\$[^$]*\$/g, "…");
+
+      topic.text = unmark(marked);
+      topic.label = noMath(unmark(sentences[0] || marked));
+      topic.cites = [...topic.cites.values()].map(({ a, info }) => {
+        const sentence = sentences.find((s) => s.includes(mark(topic.links.indexOf(a)))) || "";
+        return { info, sentence: truncate(noMath(unmark(sentence)), 260) };
+      });
+      delete topic.links;
+      delete topic.section;
+    }
+
+    return {
+      sections: [...sections.values()].map((s) => ({ title: s.title, heading: s.heading, topics: s.topics, papers: s.entries.size })),
+      totalCitations,
+      totalPapers: allEntries.size,
+    };
+  }
+
+  // ------------------------------------------------------------ scrolling
+
+  get scrollTop() { return this.win?.scrollY || 0; }
+  set scrollTop(y) { this.win?.scrollTo(0, y); }
+
+  /** Scroll to an element (or element id), flash it, and offer a way back. */
+  jumpTo(target, { remember = true } = {}) {
+    const el = typeof target === "string" ? this.doc.getElementById(target) : target;
+    if (!el) return;
+    const from = this.scrollTop;
+    el.scrollIntoView({ block: "start", behavior: "auto" });
+    this.win.scrollBy(0, -12);
+    el.classList.remove("pt-flash");
+    void el.offsetWidth;
+    el.classList.add("pt-flash");
+    if (remember && Math.abs(this.scrollTop - from) > 200) this.hooks.jumped(this, from);
+  }
+
+  /**
+   * Magnify or shrink the paper inside this view only, the way zooming a page
+   * does: the layout is frozen at its 100% width, so every line breaks where it
+   * did before. Zoomed in, the page becomes wider than the pane and scrolls sideways.
+   */
+  setZoom(z) {
+    const doc = this.doc;
+    if (!doc?.body) return;
+    const root = doc.documentElement;
+    const body = doc.body;
+    const place = this.win.scrollY / Math.max(1, root.scrollHeight);
+    if (!root.style.zoom) this.widthAtFull = body.getBoundingClientRect().width;
+    root.style.zoom = z === 1 ? "" : String(z);
+    if (z !== 1 && this.widthAtFull) {
+      body.style.setProperty("width", `${this.widthAtFull}px`, "important");
+      body.style.setProperty("max-width", "none", "important");
+    } else {
+      body.style.removeProperty("width");
+      body.style.removeProperty("max-width");
+    }
+    this.win.scrollTo(this.win.scrollX, place * root.scrollHeight);
+  }
+
+  /** Scroll to a locator taken from a link in this document (an element id). */
+  goTo(id) {
+    this.jumpTo(id, { remember: false });
+  }
+
+  destroy() {
+    this.el.remove();
+  }
+}

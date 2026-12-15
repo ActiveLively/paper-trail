@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Paper Trail</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f3a5f'/%3E%3Cpath d='M9 8h10l4 4v12H9z' fill='%23fff'/%3E%3Cpath d='M12 15h8M12 19h8' stroke='%23e0a526' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/vendor/pdfjs/web/pdf_viewer.css">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Paper Trail home">
+      <svg viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><rect width="32" height="32" rx="7" fill="var(--brand)"/><path d="M9 8h10l4 4v12H9z" fill="#fff"/><path d="M12 15h8M12 19h8" stroke="var(--marker)" stroke-width="2" stroke-linecap="round"/></svg>
+      <span>Paper Trail</span>
+    </a>
+    <form class="open-form" id="open-form" autocomplete="off">
+      <input id="open-input" type="text" inputmode="url" spellcheck="false"
+             placeholder="Paste a paper link, arXiv ID, or DOI" aria-label="Paper link, arXiv ID, or DOI">
+      <button type="submit" class="btn primary">Open</button>
+    </form>
+    <button type="button" class="btn" id="history-btn" aria-expanded="false" aria-controls="history" title="Recent searches and the index of summarized papers">History</button>
+    <div class="mode" id="mode" role="radiogroup" aria-label="Summaries">
+      <span class="mode-label">Summaries</span>
+      <button type="button" role="radio" data-mode="claude" aria-checked="false" disabled>Claude</button>
+      <button type="button" role="radio" data-mode="extractive" aria-checked="false" disabled>Extractive</button>
+      <button type="button" role="radio" data-mode="off" aria-checked="false">Off</button>
+    </div>
+  </header>
+
+  <main class="workspace" id="workspace">
+    <section class="welcome" id="welcome">
+      <h1>Read a paper without losing your place.</h1>
+      <p class="lede">Paste a link above. Hover any citation to see what it is, open it beside the one you're reading, and keep following references from there.</p>
+      <div class="examples">
+        <span class="examples-label">Try one</span>
+        <button class="example" data-url="https://arxiv.org/abs/1706.03762"><b>Attention Is All You Need</b><span>arXiv · HTML</span></button>
+        <button class="example" data-url="https://arxiv.org/abs/1512.03385"><b>Deep Residual Learning for Image Recognition</b><span>arXiv · HTML</span></button>
+        <button class="example" data-url="https://aclanthology.org/N19-1423/"><b>BERT</b><span>ACL Anthology · PDF</span></button>
+      </div>
+      <div class="recents" id="recents" hidden></div>
+      <ul class="howto">
+        <li><kbd>hover</kbd> a citation, figure or section link for a preview card</li>
+        <li><kbd>click</kbd> a link to pin its card; <b>Open beside</b> stacks the paper to the right</li>
+        <li><kbd>select</kbd> any passage, then <b>Summarize</b></li>
+        <li><b>Summaries</b> (top right) chooses who writes them: Claude, a no-AI extractive method, or nobody</li>
+        <li>use the split button in a paper's header to see two parts of it at once</li>
+      </ul>
+    </section>
+  </main>
+
+  <aside class="history" id="history" aria-label="History" hidden>
+    <header class="hist-head">
+      <div class="hist-tabs" role="tablist">
+        <button type="button" role="tab" data-tab="searches" aria-selected="true">Recent searches <span class="count"></span></button>
+        <button type="button" role="tab" data-tab="papers" aria-selected="false">Summaries <span class="count"></span></button>
+      </div>
+      <button type="button" class="icon-btn hist-close" aria-label="Close history" title="Close (Esc)">×</button>
+    </header>
+    <div class="hist-body"></div>
+  </aside>
+
+  <div id="overlay"></div>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
