@@ -6,6 +6,7 @@
   <title>Paper Trail</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231f3a5f'/%3E%3Cpath d='M9 8h10l4 4v12H9z' fill='%23fff'/%3E%3Cpath d='M12 15h8M12 19h8' stroke='%23e0a526' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/vendor/pdfjs/web/pdf_viewer.css">
+  <link rel="stylesheet" href="/vendor/katex/katex.min.css">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -15,9 +16,12 @@
       <span>Paper Trail</span>
     </a>
     <form class="open-form" id="open-form" autocomplete="off">
-      <input id="open-input" type="text" inputmode="url" spellcheck="false"
-             placeholder="Paste a paper link, arXiv ID, or DOI" aria-label="Paper link, arXiv ID, or DOI">
+      <input id="open-input" type="text" spellcheck="false" autocomplete="off"
+             placeholder="Search by title or author, or paste a link, arXiv ID or DOI"
+             aria-label="Search by title or author, or paste a link, arXiv ID or DOI"
+             role="combobox" aria-expanded="false" aria-controls="suggest" aria-autocomplete="list">
       <button type="submit" class="btn primary">Open</button>
+      <div class="suggest" id="suggest" role="listbox" aria-label="Matching papers" hidden></div>
     </form>
     <button type="button" class="btn" id="history-btn" aria-expanded="false" aria-controls="history" title="Recent searches and the index of summarized papers">History</button>
     <div class="mode" id="mode" role="radiogroup" aria-label="Summaries">
@@ -31,7 +35,7 @@
   <main class="workspace" id="workspace">
     <section class="welcome" id="welcome">
       <h1>Read a paper without losing your place.</h1>
-      <p class="lede">Paste a link above. Hover any citation to see what it is, open it beside the one you're reading, and keep following references from there.</p>
+      <p class="lede">Search for a paper by name above, or paste a link. Hover any citation to see what it is, open it beside the one you're reading, and keep following references from there.</p>
       <div class="examples">
         <span class="examples-label">Try one</span>
         <button class="example" data-url="https://arxiv.org/abs/1706.03762"><b>Attention Is All You Need</b><span>arXiv · HTML</span></button>
@@ -54,6 +58,7 @@
       <div class="hist-tabs" role="tablist">
         <button type="button" role="tab" data-tab="searches" aria-selected="true">Recent searches <span class="count"></span></button>
         <button type="button" role="tab" data-tab="papers" aria-selected="false">Summaries <span class="count"></span></button>
+        <button type="button" role="tab" data-tab="authors" aria-selected="false">Authors <span class="count"></span></button>
       </div>
       <button type="button" class="icon-btn hist-close" aria-label="Close history" title="Close (Esc)">×</button>
     </header>

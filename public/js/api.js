@@ -25,8 +25,29 @@ function memo(cache, key, work) {
 
 export const getStatus = () => fetch("/api/status").then(json);
 
+/**
+ * Open a link in the reader's default browser. If the server can't do it,
+ * fall back to an ordinary new tab so the link still goes somewhere.
+ */
+export async function openExternal(url) {
+  try {
+    await post("/api/open", { url }).then(json);
+    return true;
+  } catch (err) {
+    console.warn("Could not hand the link to the default browser:", err.message);
+    const tab = window.open(url, "_blank");
+    if (tab) tab.opener = null;
+    return Boolean(tab);
+  }
+}
+
 const papers = new Map();
-export const getPaper = (url) => memo(papers, url, () => fetch(`/api/paper?url=${encodeURIComponent(url)}`).then(json));
+/** @param {"html"|"pdf"} [format] which edition of the paper to open, when it has both */
+export const getPaper = (url, format) =>
+  memo(papers, `${format || ""}|${url}`, () => fetch(`/api/paper?url=${encodeURIComponent(url)}${format ? `&format=${format}` : ""}`).then(json));
+
+/** Papers matching a name. `deep` searches more sources; use it when the reader submits. */
+export const searchPapers = (query, deep = false) => fetch(`/api/search?q=${encodeURIComponent(query)}${deep ? "&deep=1" : ""}`).then(json);
 
 const refs = new Map();
 /** Citation text and/or links -> paper metadata. */
@@ -107,6 +128,20 @@ export function getTopics({ paperTitle, section, paragraphs }) {
   const body = { paperTitle, section, paragraphs };
   return memo(topicCache, JSON.stringify(body), () => post("/api/topics", body).then(json));
 }
+
+// ---------------------------------------------------------------- authors
+
+const authors = new Map();
+/** Who an author is: {found, id, name, current, previous, topics, stats, links, tracked, ...}. */
+export function lookupAuthor(body) {
+  return memo(authors, JSON.stringify(body), () => post("/api/author", body).then(json));
+}
+
+/** A tracked author's papers: sort is "recent" or "cited". */
+export const authorPapers = (id, sort = "recent") => fetch(`/api/author/papers?id=${encodeURIComponent(id)}&sort=${sort}`).then(json);
+
+/** Add an author to the track list; resolves to the updated history. */
+export const trackAuthor = (profile) => post("/api/history", { type: "author", profile }).then(json);
 
 // ---------------------------------------------------------------- history
 

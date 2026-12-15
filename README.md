@@ -26,17 +26,24 @@ It creates a `.venv` folder in the project and installs [sumy](https://github.co
 
 **Reading**
 
-- **Open a paper** from an arXiv link or ID, a DOI, a PDF link, or a publisher / proceedings page. arXiv papers open as HTML; everything else opens as a PDF or a cleaned-up web page.
+- **Search for a paper by title, author, or both** in the box at the top ("hinton dropout", "vaswani attention", or just a name). Matches appear as you type, with the matched author in bold; click one to open it. Pressing Enter searches more widely: it ranks by how well title and authors match, then by citations, and looks up the matched author's most cited papers. The search matches titles and author names, so a nickname that isn't in the title ("ResNet") may not find its paper.
+- **Or open one directly** from an arXiv link or ID, a DOI, a PDF link, or a publisher / proceedings page. arXiv papers open as HTML; everything else opens as a PDF or a cleaned-up web page.
+- **PDF pages or web text.** arXiv papers come in both editions, and a button in the pane's header switches between them: *PDF pages* shows the paper as separate sheets with a page counter, *Web text* as one continuous column. The choice is remembered and used for the next papers you open; a link that points at a PDF always opens as a PDF. The citation map and math-aware highlighting need the web edition.
 - **Hover a citation** for a card with the paper's title, what it's commonly known as, authors, venue, and a short summary. Click the citation to pin the card.
 - **Open beside** puts the cited paper in a new pane to the right. That pane works the same way, so you can follow references as deep as you like. Each pane's header shows where it came from.
 - **Hover a figure, table, section or equation link** for a preview. *Show in split view* opens it in a second view of the same paper while your place stays put.
 - **Split view** (a button in each pane's header) shows two independently scrolling views of one paper. The button next to it opens another copy side by side instead.
 - **Zoom** each paper on its own with the − / + buttons in its header, a trackpad pinch, or Ctrl/Cmd + scroll. It magnifies like a page: line breaks stay where they are, and a zoomed-in page scrolls sideways. Click the percentage to return to 100%.
 
+**Links that leave the app** (*Browser ↗*, the original paper, an author's homepage, a publisher's page) open in your system's default browser, not in a tab beside the app. Set `PAPERTRAIL_BROWSER` to use a different one.
+
 **Highlighting**
 
 - **A passage** (more than a few words): *Summarize*.
 - **A word or term** (up to eight words): *Define*, or *Explain + related papers*, which explains the concept and lists papers about it that you can open beside the one you're reading.
+- **An author's name**: *Author* shows where they are now, where they were before (marked school or company), what they work on, their paper and citation counts, and links. *Track author* adds them to your track list, and *Find their papers* searches for their work. This uses no AI and works with Summaries off.
+
+Math in summaries, definitions and reference cards is typeset (with KaTeX) rather than shown as raw LaTeX.
 
 **Citation map** (the list button in a pane's header)
 
@@ -45,6 +52,7 @@ A panel beside the paper with a drop-down per section. Each section lists its to
 **History** (top bar)
 
 - *Recent searches*: papers you opened from the search box. The latest five also appear on the start screen.
+- *Authors*: the people you track, each with their profile and buttons for their latest and most cited papers.
 - *Summaries*: an index of the last 100 papers a summary was shown or made for, with each paper's card summary and any highlight summaries, definitions and explanations made while reading it. It can be filtered by title, nickname, author or text.
 
 ## Summaries: Claude, extractive, or off
@@ -83,8 +91,9 @@ That makes real Claude calls (about 18), so it uses tokens. The tooltip on the *
 
 ## Where the information comes from
 
-- Titles, authors and abstracts: arXiv, Crossref, and (when they aren't rate-limiting) Semantic Scholar and OpenAlex. Only citation text, titles, search terms and paper IDs are sent to them.
+- Search results, titles, authors and abstracts: arXiv, Crossref, and (when they aren't rate-limiting) Semantic Scholar and OpenAlex. Without a key OpenAlex allows roughly a hundred searches a day, so it is only asked when you press Enter. Only citation text, titles, search terms and paper IDs are sent to them.
 - No-AI definitions and explanations: Wiktionary and Wikipedia. Only the highlighted term is sent.
+- Author profiles: OpenAlex for affiliations, topics and counts, and the author's own ORCID record for a homepage, Twitter or Google Scholar link when they listed one. OpenAlex infers affiliations from papers, so they can lag or be wrong. When no profile link is on record the card offers a search instead, drawn with a dashed border. Without a key OpenAlex allows roughly a hundred lookups a day.
 - Nicknames, written summaries, definitions and topic titles: Claude, when **Summaries** is set to Claude. When no abstract could be found a card says its summary is from memory, which is worth double-checking.
 
 ## What is stored, and where
@@ -93,7 +102,7 @@ Everything stays on this computer, in folders that git ignores:
 
 | Folder | Contents |
 |---|---|
-| `data/` | Your history: recent searches and the index of summaries |
+| `data/` | Your history: recent searches, the index of summaries, and your tracked authors |
 | `.cache/` | Saved lookups and Claude answers, so repeats are instant and free |
 | `.venv/` | The Python environment for extractive summaries |
 
@@ -109,12 +118,13 @@ Delete `data/` to erase the history, or use the *Clear* buttons in the History p
 | `CLAUDE_BIN` | Path to a specific `claude` binary |
 | `PAPERTRAIL_AI` | Set to `off` so the server never calls Claude |
 | `PAPERTRAIL_PYTHON` | Python to use for extractive summaries (default: the project's `.venv`, then `python3`) |
+| `PAPERTRAIL_BROWSER` | Application to open outgoing links in, e.g. `Firefox` (default: the system's default browser) |
 | `S2_API_KEY` | Semantic Scholar key, for more reliable lookups and TL;DRs |
 | `OPENALEX_API_KEY` | OpenAlex key |
 
 ## Known limits
 
-- Publisher sites that block automated readers or need a sign-in can't be opened in a pane; the card and the pane offer a browser link instead.
+- Some publisher sites (MIT Press, ACM and others) only admit people in a browser, or need a sign-in, and also forbid being embedded in another page. The app doesn't try to get past that. It first looks for the paper's arXiv version or an open-access copy and shows that with a note saying so; if there is none, it opens the publisher's page in your default browser.
 - In PDFs, citation cards rely on the link annotations LaTeX adds. Scanned PDFs and PDFs without internal links get no hover cards, and PDFs have no citation map.
 - Web pages are shown without their scripts, so pages that build themselves in the browser may come up empty.
 - Wikipedia and Wiktionary allow only a few anonymous requests in a row. After a burst of no-AI lookups the app says so and works again about half a minute later.

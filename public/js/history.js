@@ -2,8 +2,9 @@
 // was shown or made for (the server keeps the last ~100).
 
 import { h, truncate, hostOf } from "./util.js";
-import { getHistory, removeHistory } from "./api.js";
-import { renderSummary } from "./cards.js";
+import { getHistory, removeHistory, authorPapers } from "./api.js";
+import { renderSummary, authorDetails } from "./cards.js";
+import { renderRich } from "./math.js";
 
 const SOURCE_LABEL = {
   "claude-abstract": "Written by Claude from the abstract",
@@ -54,7 +55,7 @@ export function initHistory(app) {
   const button = document.getElementById("history-btn");
   const panel = document.getElementById("history");
   const recents = document.getElementById("recents");
-  let data = { searches: [], papers: [] };
+  let data = { searches: [], papers: [], authors: [] };
   let tab = "searches";
   let filter = "";
 
@@ -95,7 +96,7 @@ export function initHistory(app) {
 
     if (paper.summary) {
       card.append(
-        h("p", { class: "hist-summary" }, paper.summary),
+        h("p", { class: "hist-summary", html: renderRich(paper.summary) }),
         h("div", { class: `card-note ${paper.summarySource === "claude-memory" ? "warn" : ""}` },
           [SOURCE_LABEL[paper.summarySource], paper.citedIn?.length ? `cited in “${truncate(paper.citedIn[0], 60)}”` : null, timeAgo(paper.lastSeen)].filter(Boolean).join(" · ")),
       );
@@ -106,7 +107,7 @@ export function initHistory(app) {
       card.append(h("details", { class: "hist-highlights" },
         h("summary", {}, `${count} highlight ${count === 1 ? "summary" : "summaries"}`),
         paper.highlights.map((hl) => h("div", { class: "hist-highlight" },
-          h("div", { class: "summary-quote" }, hl.quote),
+          h("div", { class: "summary-quote", html: renderRich(hl.quote) }),
           h("div", { class: "summary-text", html: renderSummary(hl.summary, false) }),
           h("div", { class: "card-note" }, `${METHOD_LABEL[hl.method] || METHOD_LABEL.claude} · ${timeAgo(hl.at)}`),
         )),
@@ -120,12 +121,48 @@ export function initHistory(app) {
     return card;
   }
 
+  function authorCard(author) {
+    const papers = h("div", { class: "hist-author-papers" });
+    const loadPapers = (sort, label) => h("button", { class: "btn", onclick: async (e) => {
+      const button = e.currentTarget;
+      button.disabled = true;
+      papers.replaceChildren(h("p", { class: "card-note" }, "Loading…"));
+      try {
+        const { papers: list } = await authorPapers(author.id, sort);
+        papers.replaceChildren(
+          h("div", { class: "card-subhead" }, label),
+          ...(list.length ? list.map((p) => h("div", { class: "rel-row" },
+            p.openUrl || p.webUrl
+              ? h("button", { class: "rel-title", onclick: () => open(p.openUrl || p.webUrl, { title: p.title }) }, p.title)
+              : h("span", { class: "rel-title" }, p.title),
+            h("div", { class: "rel-meta" }, [p.year, p.venue ? truncate(p.venue, 50) : null, p.citationCount ? `${p.citationCount.toLocaleString()} citations` : null].filter(Boolean).join(" · ")),
+          )) : [h("p", { class: "card-note" }, "No papers on record.")]),
+        );
+      } catch (err) {
+        papers.replaceChildren(h("p", { class: "summary-error" }, err.message));
+      }
+      button.disabled = false;
+    } }, label);
+
+    return h("article", { class: "hist-paper" },
+      h("div", { class: "hist-paper-head" },
+        h("h3", {}, author.name),
+        h("button", { class: "hist-remove", title: "Stop tracking", "aria-label": "Stop tracking this author", onclick: () => update(removeHistory("author", author.id)) }, "×"),
+      ),
+      ...authorDetails(author).flat().filter(Boolean),
+      h("div", { class: `card-note ${author.byNameOnly ? "warn" : ""}` },
+        [author.byNameOnly ? "Matched by name only; may be a different person" : null, author.seenIn ? `added from “${truncate(author.seenIn, 50)}”` : null, timeAgo(author.addedAt)].filter(Boolean).join(" · ")),
+      h("div", { class: "hist-actions" }, loadPapers("recent", "Latest papers"), loadPapers("cited", "Most cited")),
+      papers,
+    );
+  }
+
   // ------------------------------------------------------------ panel
 
   function renderPanel() {
     const body = panel.querySelector(".hist-body");
     for (const t of panel.querySelectorAll("[data-tab]")) {
-      const count = data[t.dataset.tab].length;
+      const count = (data[t.dataset.tab] || []).length;
       t.setAttribute("aria-selected", String(t.dataset.tab === tab));
       t.querySelector(".count").textContent = count ? String(count) : "";
     }
@@ -137,6 +174,16 @@ export function initHistory(app) {
       return body.replaceChildren(
         h("div", { class: "hist-list" }, data.searches.map((s) => searchRow(s, { removable: true }))),
         h("div", { class: "hist-foot" }, confirmButton("Clear recent searches", () => update(removeHistory("searches")))),
+      );
+    }
+
+    if (tab === "authors") {
+      if (!data.authors.length) {
+        return body.replaceChildren(h("p", { class: "hist-empty" }, "Highlight an author's name in a paper and choose Author, then Track author. The people you track are listed here with their affiliation, topics, links and latest papers."));
+      }
+      return body.replaceChildren(
+        h("div", { class: "hist-list" }, data.authors.map(authorCard)),
+        h("div", { class: "hist-foot" }, confirmButton("Clear the track list", () => update(removeHistory("authors")))),
       );
     }
 
@@ -183,7 +230,8 @@ export function initHistory(app) {
 
   async function update(promise) {
     try {
-      data = await promise;
+      const next = await promise;
+      data = { searches: next.searches || [], papers: next.papers || [], authors: next.authors || [] };
     } catch (err) {
       console.error("History request failed", err);
     }
@@ -217,6 +265,9 @@ export function initHistory(app) {
     // Esc closes a card first; the panel only when nothing is floating above it.
     if (e.key === "Escape" && !panel.hidden && !document.querySelector("#overlay .card")) hide();
   });
+
+  // An author was tracked or untracked from a card.
+  document.addEventListener("papertrail:history-changed", refresh);
 
   refresh();
   return { refresh, show, hide };

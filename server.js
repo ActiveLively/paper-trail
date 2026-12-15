@@ -10,15 +10,18 @@ import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 import { fetchPaper, getPdfBytes, PaperError } from "./lib/papers.js";
-import { resolveReference } from "./lib/refs.js";
+import { resolveReference, findPapers, papersByAuthor, slimRef } from "./lib/refs.js";
 import { aiStatus, aiUsage, brief, summarize, concept, definition, topics, NoAiError } from "./lib/ai.js";
 import { lookupConcept, defineTerm } from "./lib/concept.js";
 import { extractive, extractiveStatus, NoExtractiveError, MAX_EXTRACTIVE_CHARS } from "./lib/extractive.js";
-import { getHistory, recordSearch, recordSummary, recordHighlight, removeHistory } from "./lib/history.js";
+import { getHistory, recordSearch, recordSummary, recordHighlight, trackAuthor, removeHistory } from "./lib/history.js";
+import { lookupAuthor } from "./lib/authors.js";
+import { openInBrowser } from "./lib/open.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(here, "public");
 const PDFJS_DIR = path.join(here, "node_modules", "pdfjs-dist");
+const KATEX_DIR = path.join(here, "node_modules", "katex", "dist");
 const CACHE_FILE = path.join(here, ".cache", "lookups.json");
 const PORT = Number(process.env.PORT) || 4173;
 const HOST = "127.0.0.1";
@@ -38,6 +41,8 @@ const MIME = {
   ".bcmap": "application/octet-stream",
   ".pfb": "application/octet-stream",
   ".ttf": "font/ttf",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
   ".icc": "application/octet-stream",
 };
 
@@ -84,6 +89,8 @@ async function cached(kind, payload, work, { keep = () => true } = {}) {
   return promise;
 }
 
+const searchCache = new Map();
+
 /** What the page sends about a highlighted term. */
 const termInput = (body) => ({
   concept: String(body.concept || "").replace(/\s+/g, " ").trim().slice(0, 120),
@@ -126,7 +133,7 @@ async function serveFile(res, root, relPath) {
     res.writeHead(200, {
       "Content-Type": MIME[path.extname(file).toLowerCase()] || "application/octet-stream",
       "Content-Length": stat.size,
-      "Cache-Control": root === PDFJS_DIR ? "public, max-age=86400" : "no-cache",
+      "Cache-Control": root === PUBLIC_DIR ? "no-cache" : "public, max-age=86400",
     });
     fs.createReadStream(file).pipe(res);
   } catch {
@@ -141,12 +148,14 @@ const routes = {
 
   "GET /api/paper": async (req, res, url) => {
     try {
-      sendJson(res, 200, await fetchPaper(url.searchParams.get("url")));
+      const format = url.searchParams.get("format");
+      sendJson(res, 200, await fetchPaper(url.searchParams.get("url"), { format: format === "pdf" || format === "html" ? format : undefined }));
     } catch (err) {
       if (!(err instanceof PaperError)) console.error("[paper]", err);
       sendJson(res, 502, {
         error: err instanceof PaperError ? err.message : "Something went wrong while fetching that paper.",
         openUrl: err.openUrl || null,
+        blocked: Boolean(err.blocked),
       });
     }
   },
@@ -159,6 +168,34 @@ const routes = {
     } catch (err) {
       sendJson(res, 502, { error: err instanceof PaperError ? err.message : "Could not fetch that PDF." });
     }
+  },
+
+  // Open a link in the reader's default browser (or the one named in PAPERTRAIL_BROWSER).
+  "POST /api/open": async (req, res) => {
+    const body = await readJson(req);
+    try {
+      await openInBrowser(body.url);
+      sendJson(res, 200, { ok: true });
+    } catch (err) {
+      sendJson(res, err.status || 502, { error: err.message });
+    }
+  },
+
+  // A name typed into the search box -> matching papers.
+  "GET /api/search": async (req, res, url) => {
+    const q = String(url.searchParams.get("q") || "").replace(/\s+/g, " ").trim().slice(0, 200);
+    if (q.length < 3) return sendJson(res, 200, { papers: [] });
+    // "deep" is sent when the reader submits the search rather than while they type.
+    const deep = url.searchParams.get("deep") === "1";
+    const key = `${deep ? "deep:" : ""}${q.toLowerCase()}`;
+    if (!searchCache.has(key)) {
+      const papers = (await findPapers(q, { deep })).map((paper) => ({ ...slimRef(paper), matchedAuthors: paper.matchedAuthors || [] }));
+      // Remember recent searches for this run only; typing produces many near-duplicates.
+      if (papers.length) searchCache.set(key, papers);
+      if (searchCache.size > 200) searchCache.delete(searchCache.keys().next().value);
+      return sendJson(res, 200, { papers });
+    }
+    sendJson(res, 200, { papers: searchCache.get(key) });
   },
 
   // Citation text / link -> paper metadata.
@@ -248,6 +285,36 @@ const routes = {
     }
   },
 
+  // A highlighted name -> who they are: affiliation, earlier institutions, topics, links.
+  "POST /api/author": async (req, res) => {
+    const body = await readJson(req);
+    const input = {
+      name: String(body.name || "").replace(/\s+/g, " ").trim().slice(0, 120),
+      paperTitle: String(body.paperTitle || "").slice(0, 400),
+      arxivId: String(body.arxivId || "").replace(/v\d+$/i, "").slice(0, 40),
+      doi: String(body.doi || "").slice(0, 200),
+    };
+    if (input.name.length < 3) return sendJson(res, 400, { error: "Highlight an author's name." });
+    try {
+      const profile = await cached("author", input, () => lookupAuthor(input), { keep: (p) => p.found });
+      sendJson(res, 200, { ...profile, tracked: getHistory().authors.some((a) => a.id === profile.id) });
+    } catch (err) {
+      console.error("[author]", err.message);
+      const busy = err.status === 429 || err.status === 403;
+      sendJson(res, 502, { error: busy ? "The author database (OpenAlex) has reached today's free limit. Try again tomorrow, or set OPENALEX_API_KEY." : `Couldn't look this author up: ${err.message}` });
+    }
+  },
+
+  // A tracked author's newest (or most cited) papers.
+  "GET /api/author/papers": async (req, res, url) => {
+    try {
+      sendJson(res, 200, { papers: await papersByAuthor(url.searchParams.get("id"), { sort: url.searchParams.get("sort") === "cited" ? "cited" : "recent" }) });
+    } catch (err) {
+      console.error("[author papers]", err.message);
+      sendJson(res, 502, { error: `Couldn't load their papers: ${err.message}` });
+    }
+  },
+
   // Reading history: recent searches and the index of summarized papers.
   "GET /api/history": async (req, res) => sendJson(res, 200, getHistory()),
 
@@ -256,7 +323,10 @@ const routes = {
     if (body.type === "search") recordSearch(body);
     else if (body.type === "summary") recordSummary(body);
     else if (body.type === "highlight") recordHighlight(body);
-    else return sendJson(res, 400, { error: "Unknown history entry." });
+    else if (body.type === "author") {
+      if (!trackAuthor(body.profile)) return sendJson(res, 400, { error: "That author can't be tracked." });
+      return sendJson(res, 200, getHistory());
+    } else return sendJson(res, 400, { error: "Unknown history entry." });
     sendJson(res, 200, { ok: true });
   },
 
@@ -326,6 +396,9 @@ const server = http.createServer(async (req, res) => {
     if (req.method !== "GET" && req.method !== "HEAD") return sendJson(res, 405, { error: "Method not allowed" });
     if (url.pathname.startsWith("/vendor/pdfjs/")) {
       return await serveFile(res, PDFJS_DIR, decodeURIComponent(url.pathname.slice("/vendor/pdfjs/".length)));
+    }
+    if (url.pathname.startsWith("/vendor/katex/")) {
+      return await serveFile(res, KATEX_DIR, decodeURIComponent(url.pathname.slice("/vendor/katex/".length)));
     }
     const rel = url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname.slice(1));
     return await serveFile(res, PUBLIC_DIR, rel);

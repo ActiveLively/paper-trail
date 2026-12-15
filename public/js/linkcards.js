@@ -6,6 +6,7 @@
 import { h, truncate, hostOf } from "./util.js";
 import { lookupRef, lookupBrief, recordHistory } from "./api.js";
 import { isPaperUrl, isLikelyReadable, nicknameFromTitle } from "./citation.js";
+import { renderRich } from "./math.js";
 
 const skeleton = () => h("div", { class: "skeleton" }, h("i"), h("i"), h("i"));
 
@@ -60,7 +61,8 @@ export function buildCitationCard(card, info, env) {
     if (name) chipRow.append(h("span", { class: "chip", title: "What this paper is commonly called" }, h("small", {}, "known as"), name));
     chipRow.hidden = !name;
   };
-  const setSummary = (text, cls = "") => summaryBox.replaceChildren(text ? h("p", { class: `card-summary ${cls}` }, text) : "");
+  // Abstracts and Claude's summaries both carry math as LaTeX; typeset it.
+  const setSummary = (text, cls = "") => summaryBox.replaceChildren(text ? h("p", { class: `card-summary ${cls}`, html: renderRich(text) }) : "");
 
   (async () => {
     let ref;

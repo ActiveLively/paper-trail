@@ -178,7 +178,8 @@ async function findTitle(pdf, index) {
     const title = squish((await pdf.getMetadata())?.info?.Title);
     if (title.length >= 8 && !/\.(dvi|tex|docx?|pdf|indd)$|^microsoft word|^untitled|^paper\s*\d*$/i.test(title)) return title;
   } catch { /* fall through */ }
-  const items = (await index.items(0)).filter((i) => i.str.trim().length > 1);
+  // arXiv stamps its ID down the margin in large type; that is not the title.
+  const items = (await index.items(0)).filter((i) => i.str.trim().length > 1 && !/^arXiv:\d/i.test(i.str.trim()));
   if (!items.length) return "";
   const biggest = Math.max(...items.map((i) => i.h));
   const title = squish(items.filter((i) => i.h >= biggest * 0.93).map((i) => i.str).join(" "));
@@ -213,7 +214,8 @@ export class PdfView {
     this.hooks = hooks;
     this.viewerEl = h("div", { class: "pdfViewer" });
     this.scroller = h("div", { class: "pdf-scroller", tabindex: "0" }, this.viewerEl);
-    this.el = h("div", { class: "view pdf" }, this.scroller);
+    this.pageBadge = h("div", { class: "page-badge", "aria-live": "off" });
+    this.el = h("div", { class: "view pdf" }, this.scroller, this.pageBadge);
     this.ready = new Promise((resolve) => (this.resolveReady = resolve));
     this.cleanup = [];
     this.zoom = 1;
@@ -232,10 +234,13 @@ export class PdfView {
       textLayerMode: 1,
     });
     this.linkService.setViewer(this.viewer);
+    const showPage = (n) => (this.pageBadge.textContent = `Page ${n} of ${this.pdf.numPages}`);
     this.eventBus.on("pagesinit", () => {
       this.#applyScale();
+      showPage(1);
       this.resolveReady();
     });
+    this.eventBus.on("pagechanging", (e) => showPage(e.pageNumber));
     this.viewer.setDocument(this.pdf);
     this.linkService.setDocument(this.pdf, null);
 

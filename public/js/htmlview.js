@@ -45,8 +45,11 @@ export function prepareHtml(paper) {
   const doc = new DOMParser().parseFromString(paper.html, "text/html");
   const base = doc.querySelector("base[href]") ? absolutize(doc.querySelector("base[href]").getAttribute("href"), paper.url) : paper.url;
 
+  // The title heading can carry footnote marks and their text; read it without them.
+  const heading = doc.querySelector(".ltx_title_document")?.cloneNode(true);
+  heading?.querySelectorAll(".ltx_note, sup").forEach((n) => n.remove());
   const title = squish(
-    doc.querySelector(".ltx_title_document")?.textContent ||
+    heading?.textContent ||
     doc.querySelector('meta[name="citation_title"]')?.getAttribute("content") ||
     doc.querySelector('meta[property="og:title"]')?.getAttribute("content") ||
     doc.title ||
@@ -235,6 +238,8 @@ export class HtmlView {
         // For looking up a highlighted term: where it appears, and what the paper is about.
         context: squish(block?.textContent).slice(0, 500),
         about: squish(doc.querySelector(".ltx_abstract, #abstract, .abstract, [class*='abstract' i]")?.textContent).slice(0, 600),
+        // Selected inside the paper's list of authors, so a name here is certainly a person.
+        inAuthors: Boolean((range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement)?.closest(".ltx_authors, .ltx_creator, .ltx_personname, .authors, .author, [class*='author' i]")),
         rectFn: () => {
           const rects = sel.rangeCount ? sel.getRangeAt(0).getClientRects() : [];
           const last = rects[rects.length - 1];

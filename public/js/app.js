@@ -6,9 +6,10 @@
 // reads left to right.
 
 import { h, icon, drag, clamp, truncate, hostOf } from "./util.js";
-import { getStatus, getPaper, recordHistory } from "./api.js";
+import { getStatus, getPaper, recordHistory, openExternal } from "./api.js";
 import { initHistory } from "./history.js";
 import { renderCitationMap } from "./citemap.js";
+import { initSearch } from "./search.js";
 import { hoverCard, selection, pressedOutside, escapePressed } from "./cards.js";
 import { buildCitationCard, buildInternalCard, buildExternalCard } from "./linkcards.js";
 import { prepareHtml, HtmlView } from "./htmlview.js";
@@ -21,6 +22,9 @@ const input = document.getElementById("open-input");
 const modeEl = document.getElementById("mode");
 
 const panes = [];
+
+// Which edition to open when a paper has both: "pdf" (pages) or "html" (web text).
+const FORMAT_KEY = "papertrail.format";
 
 // Who writes summaries: "claude", "extractive" (no AI), or "off".
 const MODE_KEY = "papertrail.summaries";
@@ -69,10 +73,14 @@ const hooks = {
     hoverCard.pin(key, rectFn, (card) => fillCard(card, view, () => info));
   },
   selection(view, sel) {
-    if (mode === "off") sel = null;
     // A few words are a term to define or look up; anything longer is a passage to summarize.
     const isTerm = sel && sel.text.length <= 80 && sel.text.split(/\s+/).length <= 8 && /\p{L}{2}/u.test(sel.text) && !/[.!?]\s/.test(sel.text);
     if (sel && !isTerm && sel.text.length < 20) sel = null;
+    // Two to four capitalised words with nothing else in them read as a person's name.
+    const name = isTerm ? sel.text.replace(/[\d*†‡§¶,;]+/g, " ").replace(/\s+/g, " ").trim() : "";
+    const isName = /^(\p{Lu}[\p{L}'’.-]*\s+){1,3}\p{Lu}[\p{L}'’-]+$/u.test(name) && name.length <= 40;
+    // With summaries off, the only thing offered for a highlight is an author's profile, which uses no AI.
+    if (mode === "off" && !isName) sel = null;
     if (!sel && selectionOwner !== view) return;
     selectionOwner = sel ? view : null;
     const paper = view.pane.paper;
@@ -80,6 +88,8 @@ const hooks = {
       ...sel,
       mode,
       kind: isTerm ? "term" : "passage",
+      name: isName ? name : "",
+      paperDoi: paper?.doi || "",
       openBeside: (url, opts) => app.openPaper(url, { after: view.pane, via: `“${truncate(sel.text, 30)}”`, ...opts }),
       paperTitle: view.pane.title,
       // Identifies the paper in the history's index.
@@ -99,6 +109,13 @@ const hooks = {
     view.pane.offerBack(view, from);
   },
 };
+
+/** A short message at the bottom of the window that goes away by itself. */
+function toast(message) {
+  const el = h("div", { class: "toast", role: "status" }, message);
+  document.getElementById("overlay").append(el);
+  setTimeout(() => el.remove(), 8000);
+}
 
 // ---------------------------------------------------------------- panes
 
@@ -123,7 +140,9 @@ class Pane {
       h("button", { class: "icon-btn", title: "Zoom in", "aria-label": "Zoom in", onclick: () => this.setZoom(this.zoom + 0.1) }, "+"),
     );
     this.mapBtn = h("button", { class: "icon-btn", title: "Citation map: this paper's sections, their topics, and the papers each one cites", "aria-label": "Citation map", "aria-pressed": "false", onclick: () => this.toggleMap() }, icon("map"));
+    this.formatBtn = h("button", { class: "text-btn", hidden: true, onclick: () => this.switchFormat() }, "PDF pages");
     const tools = h("div", { class: "pane-tools" },
+      this.formatBtn,
       zoomGroup,
       this.mapBtn,
       this.splitBtn,
@@ -190,6 +209,59 @@ class Pane {
     this.titleEl.title = title;
   }
 
+  /** The "PDF pages" / "Web text" switch, shown when the paper comes in both editions. */
+  renderFormatButton(asked) {
+    const both = this.paper.formats?.length > 1;
+    this.formatBtn.hidden = !both;
+    if (both) {
+      const toPdf = this.paper.kind === "html";
+      this.formatBtn.textContent = toPdf ? "PDF pages" : "Web text";
+      this.formatBtn.title = toPdf
+        ? "Show this paper as its PDF, page by page. Your choice is remembered for other papers."
+        : "Show this paper as a web page: one continuous column, with the citation map. Your choice is remembered for other papers.";
+    } else if (asked === "html" && this.paper.kind === "pdf" && this.paper.arxivId) {
+      toast("This paper has no web edition on arXiv, so it is shown as a PDF.");
+    }
+  }
+
+  /** Reload this pane with the paper's other edition. */
+  async switchFormat() {
+    if (!this.paper || this.switching) return;
+    this.switching = true;
+    const next = this.paper.kind === "html" ? "pdf" : "html";
+    localStorage.setItem(FORMAT_KEY, next);
+    hoverCard.close();
+    selection.update(null);
+    for (const view of this.views) view.destroy();
+    this.views = [];
+    this.handle?.remove();
+    this.loaded?.destroy();
+    this.loaded = null;
+    this.prepared = null;
+    this.mapBuilt = false;
+    this.mapEl.hidden = true;
+    this.mapEl.replaceChildren();
+    this.mapBtn.setAttribute("aria-pressed", "false");
+    this.splitBtn.setAttribute("aria-pressed", "false");
+    this.format = next;
+    try {
+      await this.load();
+    } finally {
+      this.switching = false;
+    }
+  }
+
+  /** A line under the header, e.g. when a different copy of the paper is being shown. */
+  showNotice(text, publisherUrl) {
+    this.noticeEl?.remove();
+    this.noticeEl = h("div", { class: "pane-notice" },
+      h("span", {}, text),
+      publisherUrl && h("a", { href: publisherUrl, target: "_blank", rel: "noopener" }, "Publisher's page ↗"),
+      h("button", { class: "card-close", title: "Dismiss", "aria-label": "Dismiss this note", onclick: () => this.noticeEl.remove() }, "×"),
+    );
+    this.el.querySelector(".pane-head").after(this.noticeEl);
+  }
+
   showState(...children) {
     this.clearState();
     this.stateEl = h("div", { class: "pane-state" }, ...children);
@@ -204,25 +276,39 @@ class Pane {
   async load() {
     this.showState(h("div", { class: "spinner" }), h("div", { class: "msg" }, "Fetching the paper…"));
     try {
-      this.paper = await getPaper(this.url);
+      // The reader's last choice of edition (PDF pages or web text) applies to new papers too.
+      const asked = this.format || localStorage.getItem(FORMAT_KEY) || undefined;
+      this.paper = await getPaper(this.url, asked);
       if (!panes.includes(this)) return;
       this.originalLink.href = this.paper.webUrl || this.paper.url;
+      this.renderFormatButton(asked);
       if (this.paper.kind === "html") {
         this.prepared = prepareHtml(this.paper);
         this.setTitle(this.prepared.title || this.title || hostOf(this.paper.url));
       } else {
         this.loaded = await loadPdf(this.paper);
-        this.setTitle(this.loaded.title || this.title || hostOf(this.paper.url));
+        // A title already read from the paper's web edition beats one guessed from PDF type sizes.
+        this.setTitle((this.format && this.title) || this.loaded.title || this.title || hostOf(this.paper.url));
       }
       await this.addView();
       this.clearState();
-      if (this.fromSearch) {
+      if (this.paper.notice) this.showNotice(this.paper.notice, this.paper.publisherUrl);
+      if (this.fromSearch && !this.recorded) {
+        this.recorded = true;
         recordHistory({ type: "search", query: this.url, url: this.paper.webUrl || this.paper.url, title: this.title, kind: this.paper.kind });
       }
     } catch (err) {
       console.error(err);
       if (!panes.includes(this)) return;
       const openUrl = err.openUrl || (/^https?:/i.test(this.url) ? this.url : null);
+      // A site that only admits people in a browser: hand the page to the reader's browser.
+      if (err.blocked && openUrl && !this.triedBrowser) {
+        this.triedBrowser = true;
+        if (await openExternal(openUrl)) {
+          toast(`${hostOf(openUrl)} can't be shown inside the app, so it opened in your browser instead.`);
+          return this.close();
+        }
+      }
       this.showState(
         h("div", { class: "msg" }, h("b", {}, "Couldn't open this paper here"), err.message || "Something went wrong."),
         h("div", { style: "display:flex;gap:8px" },
@@ -392,13 +478,16 @@ const app = {
 
 const historyPanel = initHistory(app);
 
-form.addEventListener("submit", (e) => {
+// Every link that leaves the app ("Browser ↗", an author's homepage, the original paper…)
+// opens in the reader's default browser rather than in a tab next to the app.
+document.addEventListener("click", (e) => {
+  const link = e.target.closest?.('a[target="_blank"]');
+  if (!link || !/^https?:\/\//i.test(link.href) || e.defaultPrevented) return;
   e.preventDefault();
-  if (!input.value.trim()) return input.focus();
-  app.openPaper(input.value);
-  input.value = "";
-  input.blur();
+  openExternal(link.href);
 });
+
+initSearch({ form, input, list: document.getElementById("suggest"), openPaper: (url, opts) => app.openPaper(url, opts) });
 
 for (const button of document.querySelectorAll(".example")) {
   button.addEventListener("click", () => app.openPaper(button.dataset.url));

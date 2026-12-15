@@ -7,6 +7,7 @@
 
 import { h, truncate } from "./util.js";
 import { getTopics } from "./api.js";
+import { renderRich } from "./math.js";
 
 /**
  * @param {HTMLElement} container
@@ -81,8 +82,8 @@ export function renderCitationMap(container, { map, paperTitle, getMode, onJump,
         const { topics } = await getTopics({ paperTitle, section: section.title, paragraphs: section.topics.map((t) => t.text) });
         topics.forEach((topic, i) => {
           if (!topicEls[i] || !topic.title) return;
-          topicEls[i].label.textContent = topic.title;
-          topicEls[i].summary.textContent = topic.summary;
+          topicEls[i].label.innerHTML = renderRich(topic.title);
+          topicEls[i].summary.innerHTML = renderRich(topic.summary);
           topicEls[i].summary.hidden = !topic.summary;
         });
         note.textContent = "Topic titles and summaries by Claude.";

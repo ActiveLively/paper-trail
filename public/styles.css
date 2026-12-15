@@ -95,6 +95,7 @@ button { cursor: pointer; }
 }
 
 .open-form {
+  position: relative;
   flex: 1;
   display: flex;
   gap: 8px;
@@ -261,7 +262,7 @@ kbd {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.pane-tools { flex: none; display: flex; gap: 2px; }
+.pane-tools { flex: none; display: flex; align-items: center; gap: 2px; }
 
 .icon-btn {
   display: inline-grid;
@@ -333,7 +334,36 @@ body.dragging-row { cursor: row-resize; }
 /* PDF views */
 .pdf-scroller { position: absolute; inset: 0; overflow: auto; background: #e9e7e1; }
 @media (prefers-color-scheme: dark) { .pdf-scroller { background: #2a2925; } }
-.pdf-scroller .pdfViewer .page { margin: 10px auto; border: 0; box-shadow: 0 1px 4px rgb(0 0 0 / 0.25); }
+/* Each page is a separate sheet with space around it, like a printed paper. */
+.pdf-scroller .pdfViewer { padding: 8px 0 28px; }
+.pdf-scroller .pdfViewer .page { margin: 0 auto 22px; border: 0; box-shadow: 0 0 0 1px rgb(0 0 0 / 0.08), 0 2px 10px rgb(0 0 0 / 0.22); }
+.page-badge {
+  position: absolute;
+  right: 22px;
+  bottom: 14px;
+  z-index: 4;
+  padding: 3px 9px;
+  border-radius: 99px;
+  background: rgb(30 28 24 / 0.72);
+  color: #fff;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+.page-badge:empty { display: none; }
+.text-btn {
+  height: 26px;
+  margin-right: 6px;
+  padding: 0 9px;
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 550;
+  white-space: nowrap;
+}
+.text-btn:hover { background: var(--surface-2); border-color: var(--accent); }
 .pdf-scroller .annotationLayer .linkAnnotation > a:hover { background: rgb(224 165 38 / 0.28); opacity: 1; box-shadow: none; }
 
 /* Loading / error states inside a pane */
@@ -699,3 +729,88 @@ button.rel-title:hover { text-decoration: underline; }
 .map-cite-tag { flex: none; color: var(--accent); font-size: 11.5px; font-weight: 650; }
 .map-cite-title { font: 600 13px/1.3 var(--serif); }
 .map-cite-why { color: var(--muted); font-size: 11.5px; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+
+/* ------------------------------------------------------------ notices */
+
+.pane-notice {
+  flex: none;
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 8px 6px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--marker-soft);
+  color: var(--marker-text);
+  font-size: 12.5px;
+}
+.pane-notice span { flex: 1; }
+.pane-notice a { flex: none; color: inherit; font-weight: 600; }
+.pane-notice .card-close { color: inherit; }
+
+.toast {
+  position: absolute;
+  left: 50%;
+  bottom: 22px;
+  transform: translateX(-50%);
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 10px 16px;
+  border-radius: 10px;
+  background: var(--text);
+  color: var(--surface);
+  font-size: 13px;
+  box-shadow: var(--shadow);
+  pointer-events: auto;
+  text-wrap: pretty;
+}
+
+/* ------------------------------------------------------------ search results */
+
+.suggest {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  z-index: 60;
+  max-height: min(70vh, 520px);
+  overflow-y: auto;
+  padding: 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+}
+.suggest-row {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  text-align: left;
+}
+.suggest-row[aria-selected="true"] { background: var(--accent-soft); }
+.suggest-title { font: 600 14.5px/1.3 var(--serif); text-wrap: pretty; }
+.suggest-meta { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.suggest-status { padding: 7px 10px 6px; color: var(--faint); font-size: 12px; }
+
+/* ------------------------------------------------------------ math in summaries */
+
+.katex { font-size: 1.04em; }
+.katex-display { margin: 0.5em 0; overflow-x: auto; overflow-y: hidden; }
+code.tex, .summary-text code, .card-summary code { font: 0.92em var(--mono); padding: 0 3px; border-radius: 3px; background: var(--surface-2); }
+.suggest-meta b { color: var(--text); font-weight: 650; }
+
+/* ------------------------------------------------------------ authors */
+
+.author-facts { display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; margin: 0 0 9px; font-size: 13px; line-height: 1.4; }
+.author-facts dt { color: var(--faint); font-size: 11px; font-weight: 650; letter-spacing: 0.05em; text-transform: uppercase; padding-top: 2px; white-space: nowrap; }
+.author-facts dd { margin: 0; min-width: 0; }
+.author-topics { display: flex; flex-wrap: wrap; gap: 4px; }
+.topic { padding: 1px 7px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--line); font-size: 12px; }
+.author-links { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 9px; }
+.author-links .btn { height: 26px; font-size: 12px; }
+.author-links .btn.quiet { border-color: var(--line); border-style: dashed; }
+.hist-author-papers { display: grid; gap: 8px; margin-top: 8px; }
+.hist-author-papers:empty { display: none; }
+.hist-tabs button { padding-inline: 8px; }

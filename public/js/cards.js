@@ -2,8 +2,9 @@
 // "Summarize" button that follows a text selection, and the summary card.
 // Everything is positioned in viewport coordinates inside #overlay.
 
-import { h, clamp, truncate, escapeHtml, icon } from "./util.js";
-import { streamSummary, extractSummary, defineTerm, streamConcept, recordHistory } from "./api.js";
+import { h, clamp, truncate, icon } from "./util.js";
+import { streamSummary, extractSummary, defineTerm, streamConcept, recordHistory, lookupAuthor, trackAuthor, removeHistory } from "./api.js";
+import { renderRich } from "./math.js";
 
 const overlay = document.getElementById("overlay");
 const MARGIN = 8;
@@ -157,8 +158,8 @@ export function renderSummary(text, streaming) {
       list = null;
     }
   }
-  const inline = (s) => escapeHtml(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/`([^`]+)`/g, "<code>$1</code>");
-  let html = blocks.map((b) => (b.items ? `<ul>${b.items.map((i) => `<li>${inline(i)}</li>`).join("")}</ul>` : `<p>${inline(b.text)}</p>`)).join("");
+  // renderRich escapes the text and typesets any LaTeX in it.
+  let html = blocks.map((b) => (b.items ? `<ul>${b.items.map((i) => `<li>${renderRich(i)}</li>`).join("")}</ul>` : `<p>${renderRich(b.text)}</p>`)).join("");
   if (streaming) html += '<span class="caret"></span>';
   return html;
 }
@@ -175,7 +176,7 @@ function openSummary(rect, { text, paperTitle, mode, paper }) {
   const isExtractive = mode === "extractive";
   const parts = makeCard("summary-card pinned");
   parts.kickerText.textContent = isExtractive ? "Key sentences from your selection" : "Summary of your selection";
-  const quote = h("div", { class: "summary-quote" }, truncate(text, 220));
+  const quote = h("div", { class: "summary-quote", html: renderRich(truncate(text, 220)) });
   const waiting = () => h("div", { class: "skeleton" }, h("i"), h("i"), h("i"));
   const out = h("div", { class: "summary-text" }, waiting());
   const note = h("div", { class: "card-note" });
@@ -203,7 +204,7 @@ function openSummary(rect, { text, paperTitle, mode, paper }) {
   };
   const runExtractive = async () => {
     const result = await extractSummary({ text }, abort.signal);
-    out.replaceChildren(h("ul", {}, result.sentences.map((s) => h("li", {}, s))));
+    out.replaceChildren(h("ul", {}, result.sentences.map((s) => h("li", { html: renderRich(s) }))));
     finalText = result.sentences.join("\n");
     note.textContent = result.method === "none"
       ? "Your selection is too short to rank, so this is all of it. No AI was used."
@@ -341,6 +342,85 @@ function openConcept(rect, { text, context, about, paperTitle, mode, paper, open
   });
 }
 
+const PLACE_KIND = { education: "school", company: "company", government: "government lab", facility: "research facility", nonprofit: "nonprofit", healthcare: "hospital" };
+const placeLine = (p) => [p.name, PLACE_KIND[p.type], p.years].filter(Boolean).join(" · ");
+
+/** The body of an author profile; also used for the track list in History. */
+export function authorDetails(profile) {
+  const stats = [
+    profile.stats?.works ? `${profile.stats.works.toLocaleString()} papers` : null,
+    profile.stats?.citations ? `${profile.stats.citations.toLocaleString()} citations` : null,
+    profile.stats?.hIndex ? `h-index ${profile.stats.hIndex}` : null,
+  ].filter(Boolean).join(" · ");
+  return [
+    h("dl", { class: "author-facts" },
+      h("dt", {}, "Now at"), h("dd", {}, profile.current ? placeLine(profile.current) : "Not on record"),
+      profile.previous?.length ? [h("dt", {}, "Before"), h("dd", {}, profile.previous.map((p) => h("div", {}, placeLine(p))))] : null,
+      profile.topics?.length ? [h("dt", {}, "Works on"), h("dd", { class: "author-topics" }, profile.topics.map((t) => h("span", { class: "topic" }, t)))] : null,
+    ),
+    stats && h("div", { class: "card-meta" }, stats),
+    h("div", { class: "author-links" }, (profile.links || []).map((l) =>
+      h("a", { class: `btn ${l.search ? "quiet" : ""}`, href: l.url, target: "_blank", rel: "noopener", title: l.search ? "Opens a search; no profile link is on record" : l.url }, `${l.label} ↗`))),
+  ];
+}
+
+function openAuthor(rect, { name, paperTitle, paper, paperDoi }) {
+  const card = openSlotCard(rect, "Author");
+  const title = h("h3", { class: "card-title" }, name);
+  const body = h("div", {}, waitingLines());
+  const note = h("div", { class: "card-note" });
+  card.body.append(title, body, note);
+  card.reflow();
+
+  lookupAuthor({ name, paperTitle, arxivId: paper?.arxivId || "", doi: paperDoi || "" })
+    .then((profile) => {
+      if (!card.alive()) return;
+      if (!profile.found) {
+        body.replaceChildren(h("p", { class: "summary-error" }, `No author record was found for “${name}”.`));
+        return;
+      }
+      title.textContent = profile.name;
+      body.replaceChildren(...authorDetails(profile).flat().filter(Boolean));
+      note.classList.toggle("warn", profile.byNameOnly);
+      note.textContent = profile.byNameOnly
+        ? `Matched by name only${profile.namesakes ? `, and ${profile.namesakes} other ${profile.namesakes === 1 ? "author shares" : "authors share"} it` : ""}; this may be a different person. From OpenAlex.`
+        : "Matched to this paper's author list. Affiliations are from OpenAlex, which infers them from papers and can lag.";
+
+      let tracked = profile.tracked;
+      const trackBtn = h("button", { class: "btn primary" });
+      const paint = () => {
+        trackBtn.textContent = tracked ? "Tracked ✓" : "Track author";
+        trackBtn.title = tracked ? "Click to stop tracking" : "Add to your track list (History → Authors)";
+        trackBtn.classList.toggle("primary", !tracked);
+      };
+      trackBtn.addEventListener("click", async () => {
+        trackBtn.disabled = true;
+        try {
+          if (tracked) await removeHistory("author", profile.id);
+          else await trackAuthor({ ...profile, seenIn: paperTitle });
+          tracked = !tracked;
+          profile.tracked = tracked;
+          document.dispatchEvent(new CustomEvent("papertrail:history-changed"));
+        } finally {
+          trackBtn.disabled = false;
+          paint();
+        }
+      });
+      paint();
+      card.actions.append(
+        trackBtn,
+        h("button", { class: "btn", onclick: () => {
+          closeSummary();
+          document.dispatchEvent(new CustomEvent("papertrail:search", { detail: profile.name }));
+        } }, "Find their papers"),
+      );
+    })
+    .catch((err) => {
+      if (card.alive()) body.replaceChildren(h("p", { class: "summary-error" }, err.message));
+    })
+    .finally(card.reflow);
+}
+
 export const selection = {
   /**
    * A view reports its current selection (or null when it is cleared).
@@ -361,11 +441,15 @@ export const selection = {
       return button;
     };
     const noAi = sel.mode === "extractive";
-    const actions = sel.kind === "term"
-      ? [
-          action("Define", noAi ? "Look this term up in Wiktionary (no AI)" : "Define this term as the paper uses it", openDefinition),
-          action("Explain + related papers", noAi ? "Wikipedia's explanation and a literature search for this term (no AI)" : "Explain this concept and list papers about it", openConcept),
-        ]
+    const termActions = () => [
+      action("Define", noAi ? "Look this term up in Wiktionary (no AI)" : "Define this term as the paper uses it", openDefinition),
+      action("Explain + related papers", noAi ? "Wikipedia's explanation and a literature search for this term (no AI)" : "Explain this concept and list papers about it", openConcept),
+    ];
+    const authorAction = () => action("Author", "Who this is: where they work, what they work on, and links (no AI)", openAuthor);
+    // A name in the paper's author list is a person; elsewhere a name-like phrase could be either.
+    const actions = sel.name
+      ? (sel.inAuthors || sel.mode === "off" ? [authorAction()] : [authorAction(), ...termActions()])
+      : sel.kind === "term" ? termActions()
       : [noAi
           ? action("Key sentences", "Pick out the key sentences of the highlighted text (no AI)", openSummary)
           : action("Summarize", "Summarize the highlighted text with Claude", openSummary)];
