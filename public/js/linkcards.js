@@ -3,10 +3,11 @@
 //   internal  — a figure / section / equation / footnote in this paper (preview)
 //   external  — any other web link
 
-import { h, truncate, hostOf } from "./util.js";
+import { h, truncate, hostOf , aiName } from "./util.js";
 import { lookupRef, lookupBrief, recordHistory } from "./api.js";
 import { isPaperUrl, isLikelyReadable, nicknameFromTitle } from "./citation.js";
 import { renderRich } from "./math.js";
+import { openProjectMenu } from "./projects.js";
 
 const skeleton = () => h("div", { class: "skeleton" }, h("i"), h("i"), h("i"));
 
@@ -51,7 +52,9 @@ export function buildCitationCard(card, info, env) {
   const openBtn = h("button", { class: "btn primary", disabled: true }, "Open beside");
   const webLink = h("a", { class: "btn", target: "_blank", rel: "noopener" }, "Browser ↗");
   webLink.hidden = true;
-  card.actions.append(openBtn, webLink);
+  const saveBtn = h("button", { class: "btn", "data-project-menu": true, title: "Add this paper to a project" }, "Project");
+  saveBtn.hidden = true;
+  card.actions.append(openBtn, webLink, saveBtn);
   if (info.jump) card.actions.append(h("button", { class: "btn", onclick: () => (card.close(), info.jump()) }, "Go to reference"));
 
   let nickname = null;
@@ -97,6 +100,16 @@ export function buildCitationCard(card, info, env) {
     };
     wireOpen();
 
+    // A paper that was identified and can be opened can be filed in a project.
+    const fileUrl = ref.openUrl || ref.webUrl || info.urls?.find(isLikelyReadable);
+    if (ref.title && fileUrl) {
+      saveBtn.hidden = false;
+      saveBtn.onclick = () => openProjectMenu(saveBtn.getBoundingClientRect(), {
+        title: ref.title, url: fileUrl, webUrl: ref.webUrl || fileUrl, arxivId: ref.arxivId || "", doi: ref.doi || "",
+        authors: ref.authors || [], year: ref.year || null, nickname: nickname || "",
+      });
+    }
+
     const fromAbstract = ref.tldr || firstSentences(ref.abstract);
     // Keep what the card ends up showing in the history's index of papers.
     const remember = (summary, source) => {
@@ -136,9 +149,9 @@ export function buildCitationCard(card, info, env) {
       setSummary(brief.summary || fromAbstract);
       note.classList.toggle("warn", brief.basis !== "abstract");
       note.textContent =
-        brief.basis === "abstract" ? "Summary by Claude, from the abstract."
-        : brief.basis === "memory" ? "Summary by Claude from memory — no abstract was found, so check it before relying on it."
-        : "Claude didn't recognize this reference.";
+        brief.basis === "abstract" ? `Summary by ${aiName()}, from the abstract.`
+        : brief.basis === "memory" ? `Summary by ${aiName()} from memory — no abstract was found, so check it before relying on it.`
+        : `${aiName()} didn't recognize this reference.`;
       if (brief.summary && brief.basis !== "unknown") remember(brief.summary, brief.basis === "abstract" ? "claude-abstract" : "claude-memory");
       else remember(fromAbstract, abstractSource);
     } catch (err) {

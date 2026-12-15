@@ -39,21 +39,61 @@ It creates a `.venv` folder in the project and installs [sumy](https://github.co
 
 **Highlighting**
 
-- **A passage** (more than a few words): *Summarize*.
+- **A passage** (more than a few words): *Summarize*, *Explain* or *Ask*. **An equation**: *Explain* or *Ask*.
 - **A word or term** (up to eight words): *Define*, or *Explain + related papers*, which explains the concept and lists papers about it that you can open beside the one you're reading.
 - **An author's name**: *Author* shows where they are now, where they were before (marked school or company), what they work on, their paper and citation counts, and links to their Google Scholar, homepage, Twitter, LinkedIn and GitHub where those are on record. *Track author* adds them to your track list, and *Find their papers* searches for their work. This uses no AI and works with Summaries off.
 
 Math in summaries, definitions and reference cards is typeset (with KaTeX) rather than shown as raw LaTeX.
 
+**Highlight actions in full.** Each button shows its shortcut key, which works while text is highlighted:
+
+| Key | Button | What it does |
+|---|---|---|
+| `S` | Summarize | Shortens a passage: its main point in a few lines. If the passage states the paper's contributions (introductions usually do), the summary ends with every one of them, with names and numbers kept. |
+| `E` | Explain | Unpacks a passage or an equation instead of shortening it: what each symbol stands for, what each term does, the steps the authors skip. Usually longer than what you highlighted. On a short term, `E` is *Explain + related papers* instead. |
+| `D` | Define | A short term, defined as the paper uses it. |
+| `C` | Ask | A chat about the highlighted text. The passage stays as context for every question. *Continue in Claude ↗* opens the same passage and question on the AI's own site. |
+| `A` | Author | Who a highlighted name is. |
+
+Results open in a floating card. **Send to sidebar** on the card moves the result to the notes sidebar; it works while the result is still loading, and the request carries on there.
+
+**Notes sidebar** (top bar: *Notes*)
+
+- Kept results are grouped by paper. Highlight anything inside a note to define, explain, summarize or ask about it; the follow-up is filed under the note it came from, to any depth.
+- The sidebar shows the notes of the paper you are reading. Papers opened from one another (with *Open beside*) share their notes; a paper opened on its own has its own. Tick **All papers** to see everything, with a **Resume** button that reopens a paper in the view its notes were made in.
+- Each note made from a passage has a colour, and the passage is tinted with it in the paper. Click a note to jump to its passage. Several notes on one passage tint it once.
+- Opening a paper that has notes from an earlier visit says so and offers to show them.
+- **Open new results here** sends every new result straight to the sidebar instead of a card.
+
+**Your own PDFs**: drop a PDF anywhere in the window, or use the **+** at the end of the search box. The file is copied into `data/uploads/` so it can be reopened from history, projects and notes.
+
 **Citation map** (the list button in a pane's header)
 
 A panel beside the paper with a drop-down per section. Each section lists its topics (the paragraphs that cite other work), and each topic lists the papers it cites along with the sentence that cites them. Hover or click a paper for its card; *Show this paragraph in the paper* jumps to it. With Summaries set to Claude, opening a section gives each topic a short title and a one-line summary. The map needs a paper's HTML edition; it is not available for PDFs.
+
+**Projects** (top bar)
+
+Folders for papers that belong together. Add the paper you're reading with the folder button in its header, or any cited paper with *Project* on its reference card; a paper can be in several projects. The Projects panel lists each project's papers to open (one at a time, or *Open all* for up to six side by side), and lets you rename or delete a project. Projects also appear on the start screen.
+
+**Paper map** (top bar: *Map*)
+
+A web of the papers in your bank (the summaries index, recent searches, projects, and everything you've opened) showing how they relate:
+
+- An arrow from A to B means A cites B. The app learns this by reading the reference list of each paper you open, and from the citations you hover.
+- A dashed line means two papers share an author.
+- Papers are coloured by project; a dark ring marks papers you've opened.
+
+Drag to pan, scroll or pinch to zoom, drag a paper to move it. Click a paper for its summary, what it cites and what cites it, with buttons to open it or file it in a project. You can filter to one project and hide shared-author links or unconnected papers. Links only exist between papers already in your bank, and reference lists can only be read from a paper's web edition, so a paper that exists only as a PDF gains links through hovered citations alone.
+
+**Settings** (the gear in the top bar)
+
+How many papers the summaries index keeps: 250 by default, anything from 10 to 5,000. Lowering it removes the papers you saw longest ago.
 
 **History** (top bar)
 
 - *Recent searches*: papers you opened from the search box. The latest five also appear on the start screen.
 - *Authors*: the people you track, each with their profile and buttons for their latest and most cited papers.
-- *Summaries*: an index of the last 100 papers a summary was shown or made for, with each paper's card summary and any highlight summaries, definitions and explanations made while reading it. It can be filtered by title, nickname, author or text.
+- *Summaries*: an index of the last 250 papers (changeable in Settings) a summary was shown or made for, with each paper's card summary and any highlight summaries, definitions and explanations made while reading it. It can be filtered by title, nickname, author or text.
 
 ## Summaries: Claude, extractive, or off
 
@@ -75,7 +115,14 @@ The **Summaries** switch in the top bar has three settings. Your choice is remem
 1. `ANTHROPIC_API_KEY` set in the environment → the Claude API (`claude-opus-5-5` by default; override with `PAPERTRAIL_MODEL`).
 2. Otherwise, a Claude Code install on this machine (on your `PATH`, or the copy inside the Claude desktop app), run with all tools disabled, using your existing sign-in. This counts against your Claude plan's usage.
 
-A setting that isn't available on this machine is greyed out, and its tooltip says why. To make sure the server never calls Claude regardless of the switch, start it with `PAPERTRAIL_AI=off`.
+**OpenAI instead of Claude (untested).** The same features can run on OpenAI models, through one of:
+
+1. `OPENAI_API_KEY` set in the environment → the Chat Completions API (`gpt-5` by default; override with `PAPERTRAIL_OPENAI_MODEL`, and `OPENAI_BASE_URL` for a compatible server).
+2. Otherwise, a Codex CLI on your `PATH`, run as `codex exec` in a read-only sandbox in an empty folder, using your ChatGPT sign-in. Replies arrive all at once, not streamed, and token counts aren't reported.
+
+Claude is used when both are available. Choose in **Settings → AI for summaries and chat**, or start the server with `PAPERTRAIL_PROVIDER=openai`. The first choice of the Summaries switch is then labelled *ChatGPT*. This path was written from OpenAI's public API description and has never been run: there was no key or Codex install on the machine it was written on. Saved card summaries are reused whichever AI wrote them.
+
+A setting that isn't available on this machine is greyed out, and its tooltip says why. To make sure the server never calls an AI regardless of the switch, start it with `PAPERTRAIL_AI=off`.
 
 ## How much Claude it uses, and how fast it is
 
@@ -102,7 +149,7 @@ Everything stays on this computer, in folders that git ignores:
 
 | Folder | Contents |
 |---|---|
-| `data/` | Your history: recent searches, the index of summaries, and your tracked authors |
+| `data/` | Your history: recent searches, the index of summaries, tracked authors, projects, notes and chats, the reference lists behind the paper map, and settings. `data/uploads/` holds the PDFs you dropped in |
 | `.cache/` | Saved lookups and Claude answers, so repeats are instant and free |
 | `.venv/` | The Python environment for extractive summaries |
 
@@ -116,7 +163,12 @@ Delete `data/` to erase the history, or use the *Clear* buttons in the History p
 | `ANTHROPIC_API_KEY` | Use the Claude API |
 | `PAPERTRAIL_MODEL` | Model for the Claude API |
 | `CLAUDE_BIN` | Path to a specific `claude` binary |
-| `PAPERTRAIL_AI` | Set to `off` so the server never calls Claude |
+| `PAPERTRAIL_AI` | Set to `off` so the server never calls an AI |
+| `PAPERTRAIL_PROVIDER` | `claude` or `openai`: which AI to prefer when both are available (Settings overrides it) |
+| `OPENAI_API_KEY` | Use the OpenAI API (untested) |
+| `PAPERTRAIL_OPENAI_MODEL` | Model for the OpenAI API (default `gpt-5`) |
+| `OPENAI_BASE_URL` | A server that speaks the Chat Completions format, in place of api.openai.com |
+| `CODEX_BIN`, `PAPERTRAIL_CODEX_MODEL` | Path to a specific `codex` binary; model for it |
 | `PAPERTRAIL_PYTHON` | Python to use for extractive summaries (default: the project's `.venv`, then `python3`) |
 | `PAPERTRAIL_BROWSER` | Application to open outgoing links in, e.g. `Firefox` (default: the system's default browser) |
 | `S2_API_KEY` | Semantic Scholar key, for more reliable lookups and TL;DRs |

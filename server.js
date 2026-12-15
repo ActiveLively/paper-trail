@@ -9,12 +9,16 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import { fetchPaper, getPdfBytes, PaperError } from "./lib/papers.js";
+import { fetchPaper, getPdfBytes, tryArxivHtml, saveUpload, UPLOAD_DIR, PaperError } from "./lib/papers.js";
 import { resolveReference, findPapers, papersByAuthor, slimRef } from "./lib/refs.js";
-import { aiStatus, aiUsage, brief, summarize, concept, definition, topics, NoAiError } from "./lib/ai.js";
+import { aiStatus, aiUsage, brief, summarize, chat, concept, definition, topics, setProvider, NoAiError } from "./lib/ai.js";
 import { lookupConcept, defineTerm } from "./lib/concept.js";
 import { extractive, extractiveStatus, NoExtractiveError, MAX_EXTRACTIVE_CHARS } from "./lib/extractive.js";
-import { getHistory, recordSearch, recordSummary, recordHighlight, trackAuthor, removeHistory } from "./lib/history.js";
+import {
+  getHistory, getState, recordSearch, recordSummary, recordHighlight, trackAuthor, projectAction, removeHistory,
+  setSettings, recordReferences, hasReferences, getNotes, noteAction,
+} from "./lib/history.js";
+import { buildGraph, extractReferences } from "./lib/graph.js";
 import { lookupAuthor } from "./lib/authors.js";
 import { openInBrowser } from "./lib/open.js";
 
@@ -34,6 +38,7 @@ const MIME = {
   ".css": "text/css; charset=utf-8",
   ".json": "application/json; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".pdf": "application/pdf",
   ".png": "image/png",
   ".gif": "image/gif",
   ".wasm": "application/wasm",
@@ -87,6 +92,15 @@ async function cached(kind, payload, work, { keep = () => true } = {}) {
   })();
   inFlight.set(key, promise);
   return promise;
+}
+
+/** Read an opened paper's reference list (from its web edition) and remember the titles. */
+async function noteReferences(paper) {
+  let html = paper.kind === "html" ? paper.html : null;
+  if (!html && paper.arxivId && !hasReferences(paper.arxivId)) html = (await tryArxivHtml(paper.arxivId))?.html;
+  if (!html) return;
+  const { title, refs } = extractReferences(html);
+  recordReferences({ title, arxivId: paper.arxivId, url: paper.webUrl || paper.url, refs });
 }
 
 const searchCache = new Map();
@@ -149,7 +163,10 @@ const routes = {
   "GET /api/paper": async (req, res, url) => {
     try {
       const format = url.searchParams.get("format");
-      sendJson(res, 200, await fetchPaper(url.searchParams.get("url"), { format: format === "pdf" || format === "html" ? format : undefined }));
+      const paper = await fetchPaper(url.searchParams.get("url"), { format: format === "pdf" || format === "html" ? format : undefined });
+      sendJson(res, 200, paper);
+      // After answering: note what this paper cites, so the paper web can link it to your other papers.
+      noteReferences(paper).catch((err) => console.warn("[references]", err.message));
     } catch (err) {
       if (!(err instanceof PaperError)) console.error("[paper]", err);
       sendJson(res, 502, {
@@ -167,6 +184,26 @@ const routes = {
       res.end(buf);
     } catch (err) {
       sendJson(res, 502, { error: err instanceof PaperError ? err.message : "Could not fetch that PDF." });
+    }
+  },
+
+  // A PDF dropped into the app: keep a copy so it can be opened now and again later.
+  "POST /api/upload": async (req, res) => {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > 80 * 1024 * 1024) return sendJson(res, 413, { error: "That PDF is too large to open (over 80 MB)." });
+      chunks.push(chunk);
+    }
+    let name = "document.pdf";
+    try {
+      name = decodeURIComponent(String(req.headers["x-filename"] || name));
+    } catch { /* keep the default name */ }
+    try {
+      sendJson(res, 200, await saveUpload(Buffer.concat(chunks), name));
+    } catch (err) {
+      sendJson(res, 400, { error: err instanceof PaperError ? err.message : "That file couldn't be saved." });
     }
   },
 
@@ -331,6 +368,70 @@ const routes = {
     sendJson(res, 200, { ok: true });
   },
 
+  // The notes sidebar: read the whole tree; change it one step at a time.
+  "GET /api/notes": async (req, res) => sendJson(res, 200, { notes: getNotes() }),
+  "POST /api/notes": async (req, res) => {
+    const ok = noteAction(await readJson(req));
+    sendJson(res, ok ? 200 : 400, ok ? { ok: true } : { error: "That change to your notes couldn't be made." });
+  },
+
+  // The paper web: your papers and the links between them.
+  "GET /api/graph": async (req, res) => sendJson(res, 200, buildGraph(getState())),
+
+  // Settings you can change in the app (so far: how many papers the index keeps).
+  "POST /api/settings": async (req, res) => {
+    const error = setSettings(await readJson(req));
+    if (!error) setProvider(getHistory().settings.provider);
+    sendJson(res, error ? 400 : 200, error ? { error } : getHistory());
+  },
+
+  // A chat about a highlighted passage. The page sends the whole conversation each time.
+  "POST /api/chat": async (req, res) => {
+    const body = await readJson(req);
+    const passage = String(body.passage || "").trim();
+    if (!passage) return sendJson(res, 400, { error: "Highlight some text to chat about." });
+    if (passage.length > MAX_SELECTION_CHARS) {
+      return sendJson(res, 413, { error: `That selection is ${passage.length.toLocaleString()} characters; the limit is ${MAX_SELECTION_CHARS.toLocaleString()}. Highlight a smaller part.` });
+    }
+    // Keep the recent turns, starting with the reader and alternating from there.
+    const messages = [];
+    for (const m of (Array.isArray(body.messages) ? body.messages : []).slice(-30)) {
+      const role = m?.role === "assistant" ? "assistant" : "user";
+      const content = String(m?.text || "").trim().slice(0, 12000);
+      if (!content || (!messages.length && role !== "user")) continue;
+      if (messages.at(-1)?.role === role) messages.at(-1).content += `\n\n${content}`;
+      else messages.push({ role, content });
+    }
+    if (messages.at(-1)?.role !== "user") return sendJson(res, 400, { error: "Type a question first." });
+    if (!aiStatus().backend) return sendJson(res, 503, { error: new NoAiError().message, code: "no-ai" });
+
+    const abort = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abort.abort();
+    });
+    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
+    try {
+      await chat({
+        passage,
+        messages,
+        paperTitle: String(body.paperTitle || "").slice(0, 400),
+        context: String(body.context || "").slice(0, 1200),
+      }, (delta) => res.write(delta), abort.signal);
+    } catch (err) {
+      if (!abort.signal.aborted) {
+        console.error("[chat]", err.message);
+        res.write(`\n\n[error] ${err.message}`);
+      }
+    }
+    res.end();
+  },
+
+  // Projects: create / rename / delete a folder, add / remove a paper. Answers with everything, updated.
+  "POST /api/projects": async (req, res) => {
+    const ok = projectAction(await readJson(req));
+    sendJson(res, ok ? 200 : 400, ok ? getHistory() : { error: "That change to your projects couldn't be made." });
+  },
+
   "DELETE /api/history": async (req, res, url) => {
     const ok = removeHistory(url.searchParams.get("what"), url.searchParams.get("id"));
     sendJson(res, ok ? 200 : 400, ok ? getHistory() : { error: "Nothing to remove." });
@@ -357,7 +458,9 @@ const routes = {
   "POST /api/summarize": async (req, res) => {
     const body = await readJson(req);
     const text = String(body.text || "").trim();
-    if (text.length < 20) return sendJson(res, 400, { error: "Highlight a little more text to summarize." });
+    // "explain" unpacks the passage instead of shortening it, and an equation can be very short.
+    const task = body.task === "explain" ? "explain" : "summarize";
+    if (text.length < (task === "explain" ? 2 : 20)) return sendJson(res, 400, { error: `Highlight a little more text to ${task}.` });
     if (text.length > MAX_SELECTION_CHARS) {
       return sendJson(res, 413, { error: `That selection is ${text.length.toLocaleString()} characters; the limit is ${MAX_SELECTION_CHARS.toLocaleString()}. Highlight a smaller part.` });
     }
@@ -369,7 +472,7 @@ const routes = {
     });
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
     try {
-      await summarize({ text, paperTitle: String(body.paperTitle || "").slice(0, 400) }, (delta) => res.write(delta), abort.signal);
+      await summarize({ text, task, paperTitle: String(body.paperTitle || "").slice(0, 400), context: String(body.context || "").slice(0, 1200) }, (delta) => res.write(delta), abort.signal);
     } catch (err) {
       if (!abort.signal.aborted) {
         console.error("[summarize]", err.message);
@@ -398,6 +501,12 @@ const server = http.createServer(async (req, res) => {
     if (url.pathname.startsWith("/vendor/pdfjs/")) {
       return await serveFile(res, PDFJS_DIR, decodeURIComponent(url.pathname.slice("/vendor/pdfjs/".length)));
     }
+    if (url.pathname.startsWith("/api/local/")) {
+      // Only a 40-character hash plus ".pdf": nothing else in that folder can be asked for.
+      const name = url.pathname.slice("/api/local/".length);
+      if (!/^[a-f0-9]{40}\.pdf$/.test(name)) return sendJson(res, 404, { error: "Not found" });
+      return await serveFile(res, UPLOAD_DIR, name);
+    }
     if (url.pathname.startsWith("/vendor/katex/")) {
       return await serveFile(res, KATEX_DIR, decodeURIComponent(url.pathname.slice("/vendor/katex/".length)));
     }
@@ -410,10 +519,13 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// The reader's choice of AI provider, from Settings, survives restarts.
+setProvider(getHistory().settings?.provider);
+
 server.listen(PORT, HOST, async () => {
   const ai = aiStatus();
   console.log(`Paper Trail is running at http://localhost:${PORT}`);
-  console.log(ai.backend ? `Claude summaries: ${ai.label}` : `Claude summaries: unavailable (${ai.label})`);
+  console.log(ai.backend ? `AI summaries: ${ai.label}` : `AI summaries: unavailable (${ai.label})`);
   const { available } = await extractiveStatus();
   console.log(available ? "Extractive summaries: ready (sumy LexRank, no AI)" : "Extractive summaries: not set up (run `npm run setup:extractive`)");
 });

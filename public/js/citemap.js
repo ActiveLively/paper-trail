@@ -5,7 +5,7 @@
 // opening a section also asks Claude for a short title and one-line summary of
 // each topic; otherwise a topic is labelled with its own first sentence.
 
-import { h, truncate } from "./util.js";
+import { h, truncate , aiName } from "./util.js";
 import { getTopics } from "./api.js";
 import { renderRich } from "./math.js";
 
@@ -77,7 +77,7 @@ export function renderCitationMap(container, { map, paperTitle, getMode, onJump,
     el.addEventListener("toggle", async () => {
       if (!el.open || asked || getMode() !== "claude") return;
       asked = true;
-      note.textContent = "Claude is naming these topics…";
+      note.textContent = `${aiName()} is naming these topics…`;
       try {
         const { topics } = await getTopics({ paperTitle, section: section.title, paragraphs: section.topics.map((t) => t.text) });
         topics.forEach((topic, i) => {
@@ -86,7 +86,7 @@ export function renderCitationMap(container, { map, paperTitle, getMode, onJump,
           topicEls[i].summary.innerHTML = renderRich(topic.summary);
           topicEls[i].summary.hidden = !topic.summary;
         });
-        note.textContent = "Topic titles and summaries by Claude.";
+        note.textContent = `Topic titles and summaries by ${aiName()}.`;
       } catch (err) {
         asked = false;
         note.textContent = `Couldn't summarize these topics: ${truncate(err.message, 120)}`;

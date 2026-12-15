@@ -5,12 +5,15 @@
 // pane to the right of the one it was opened from, so a chain of references
 // reads left to right.
 
-import { h, icon, drag, clamp, truncate, hostOf } from "./util.js";
-import { getStatus, getPaper, recordHistory, openExternal } from "./api.js";
+import { h, icon, drag, clamp, truncate, hostOf, noteColor, aiName, setAiName } from "./util.js";
+import { getStatus, getPaper, recordHistory, openExternal, uploadPdf } from "./api.js";
 import { initHistory } from "./history.js";
 import { renderCitationMap } from "./citemap.js";
 import { initSearch } from "./search.js";
-import { hoverCard, selection, pressedOutside, escapePressed } from "./cards.js";
+import { openProjectMenu, closeProjectMenu } from "./projects.js";
+import { initGraph } from "./graph.js";
+import { initNotes } from "./notes.js";
+import { hoverCard, selection, pressedOutside, escapePressed, highlightShortcut, classifySelection } from "./cards.js";
 import { buildCitationCard, buildInternalCard, buildExternalCard } from "./linkcards.js";
 import { prepareHtml, HtmlView } from "./htmlview.js";
 import { loadPdf, PdfView } from "./pdfview.js";
@@ -22,6 +25,14 @@ const input = document.getElementById("open-input");
 const modeEl = document.getElementById("mode");
 
 const panes = [];
+let notes = null; // the notes sidebar, once it is set up (see the bottom of this file)
+let activePane = null; // the paper last clicked in or opened: its notes are the ones shown
+
+function setActive(pane) {
+  if (!pane || activePane === pane) return;
+  activePane = pane;
+  notes?.rescope();
+}
 
 // Which edition to open when a paper has both: "pdf" (pages) or "html" (web text).
 const FORMAT_KEY = "papertrail.format";
@@ -73,22 +84,16 @@ const hooks = {
     hoverCard.pin(key, rectFn, (card) => fillCard(card, view, () => info));
   },
   selection(view, sel) {
-    // A few words are a term to define or look up; anything longer is a passage to summarize.
-    const isTerm = sel && sel.text.length <= 80 && sel.text.split(/\s+/).length <= 8 && /\p{L}{2}/u.test(sel.text) && !/[.!?]\s/.test(sel.text);
-    if (sel && !isTerm && sel.text.length < 20) sel = null;
-    // Two to four capitalised words with nothing else in them read as a person's name.
-    const name = isTerm ? sel.text.replace(/[\d*†‡§¶,;]+/g, " ").replace(/\s+/g, " ").trim() : "";
-    const isName = /^(\p{Lu}[\p{L}'’.-]*\s+){1,3}\p{Lu}[\p{L}'’-]+$/u.test(name) && name.length <= 40;
-    // With summaries off, the only thing offered for a highlight is an author's profile, which uses no AI.
-    if (mode === "off" && !isName) sel = null;
+    const found = sel && classifySelection(sel.text, mode);
+    if (!found) sel = null;
     if (!sel && selectionOwner !== view) return;
     selectionOwner = sel ? view : null;
     const paper = view.pane.paper;
     selection.update(sel && {
       ...sel,
       mode,
-      kind: isTerm ? "term" : "passage",
-      name: isName ? name : "",
+      kind: found.kind,
+      name: found.name,
       paperDoi: paper?.doi || "",
       openBeside: (url, opts) => app.openPaper(url, { after: view.pane, via: `“${truncate(sel.text, 30)}”`, ...opts }),
       paperTitle: view.pane.title,
@@ -100,19 +105,153 @@ const hooks = {
     hoverCard.scrolled();
     selection.reposition();
   },
-  zoomBy(view, factor) {
-    view.pane.pinchZoom(factor);
+  zoomBy(view, factor, point) {
+    view.pane.pinchZoom(factor, view, point);
   },
-  pressed: pressedOutside,
+  pressed(view) {
+    pressedOutside();
+    closeProjectMenu();
+    setActive(view?.pane);
+  },
   escape: escapePressed,
+  key: highlightShortcut,
+  fileDrag: (over) => showDropHint(over),
+  filesDropped: (files) => openLocalPdfs(files),
   jumped(view, from) {
     view.pane.offerBack(view, from);
   },
 };
 
+// ---------------------------------------------------------------- notes <-> paper highlights
+
+/** Is this pane showing the paper a note was made in? */
+function showsPaper(pane, paper) {
+  const arxivId = (pane.paper?.arxivId || "").replace(/v\d+$/i, "");
+  return Boolean(
+    (paper?.arxivId && arxivId && paper.arxivId === arxivId) ||
+    (paper?.url && [pane.paper?.webUrl, pane.paper?.url, pane.url].includes(paper.url)) ||
+    (paper?.title && paper.title === pane.title));
+}
+
+/**
+ * Which papers' notes belong on screen: the paper being read plus its trail, meaning the
+ * papers it was opened from and the ones opened from it. A paper opened on its own
+ * (from the search box) has its own notes.
+ * @returns {((paper: object) => boolean) | null} null when no paper is open
+ */
+function noteScope() {
+  const pane = panes.includes(activePane) ? activePane : panes.at(-1);
+  if (!pane) return null;
+  let first = pane;
+  while (first.parent && panes.includes(first.parent)) first = first.parent;
+  const trail = panes.filter((p) => {
+    for (let q = p; q; q = q.parent) if (q === first) return true;
+    return false;
+  });
+  return (paper) => trail.some((p) => showsPaper(p, paper));
+}
+
+/** A paper with notes from an earlier visit was opened: say so, with a way to bring them up. */
+function announceNotes(pane) {
+  if (!notes?.hidden || pane.announced) return;
+  pane.announced = true;
+  const count = notes.roots().filter((n) => showsPaper(pane, n.paper)).length;
+  if (!count) return;
+  toast([
+    `You have ${count} ${count === 1 ? "note" : "notes"} on this paper from before. `,
+    h("button", { class: "btn", onclick: (e) => {
+      notes.show();
+      e.currentTarget.closest(".toast")?.remove();
+    } }, "Show notes"),
+  ]);
+}
+
+/** Colour, in every open paper, the passages its notes were made from. */
+function syncHighlights() {
+  const roots = notes ? notes.roots() : [];
+  for (const pane of panes) {
+    if (!pane.paper) continue;
+    const list = roots
+      // A position recorded in the PDF means nothing in the web text, and the other way round.
+      .filter((n) => n.anchor?.kind === pane.paper.kind && showsPaper(pane, n.paper))
+      .map((n) => ({ id: n.id, anchor: n.anchor, color: noteColor(n.tone) }));
+    for (const view of pane.views) view.setHighlights?.(list);
+  }
+}
+
+/** A note was clicked: bring up its paper and flash the passage it came from. */
+async function revealNote(note) {
+  if (!note.anchor) return toast("This note has no recorded place in a paper, so there is nothing to highlight.");
+  let pane = panes.find((p) => p.paper?.kind === note.anchor.kind && showsPaper(p, note.paper));
+  if (!pane) {
+    const other = panes.find((p) => p.paper && showsPaper(p, note.paper));
+    if (other) {
+      return toast(`This note was made in the ${note.anchor.kind === "pdf" ? "PDF pages" : "web text"} view. Switch this paper to that view to see its highlight.`);
+    }
+    if (!note.paper?.url) return toast("The paper this note came from isn't open, and its link wasn't saved.");
+    // Not open: open it the way the note saw it, then carry on once it has loaded.
+    pane = app.openPaper(note.paper.url, { title: note.paper.title, format: note.anchor.kind });
+    await pane.loading;
+    if (!pane.paper) return;
+  }
+  syncHighlights();
+  pane.focus();
+  const found = await pane.views[0].revealHighlight?.(note.id);
+  if (!found) toast("Couldn't find that passage in the paper as it is now.");
+}
+
+// ---------------------------------------------------------------- PDFs from this computer
+
+const dropHint = document.getElementById("drop-hint");
+function showDropHint(show) {
+  dropHint.hidden = !show;
+}
+
+/** Open PDFs chosen with the + button or dropped into the window. */
+async function openLocalPdfs(files) {
+  for (const file of files) {
+    if (file.type !== "application/pdf" && !/\.pdf$/i.test(file.name)) {
+      toast(`“${truncate(file.name, 60)}” isn't a PDF, so it wasn't opened.`);
+      continue;
+    }
+    try {
+      const { url, name } = await uploadPdf(file);
+      app.openPaper(url, { title: name.replace(/\.pdf$/i, "") });
+    } catch (err) {
+      toast(`Couldn't open “${truncate(file.name, 60)}”: ${err.message}`);
+    }
+  }
+}
+
+const carriesFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+// The hint covers the window while a file is over it, so the drop always lands here
+// rather than inside a paper.
+window.addEventListener("dragenter", (e) => carriesFiles(e) && showDropHint(true));
+window.addEventListener("dragover", (e) => {
+  if (!carriesFiles(e)) return;
+  e.preventDefault();
+  showDropHint(true);
+});
+window.addEventListener("dragleave", (e) => {
+  if (carriesFiles(e) && !e.relatedTarget) showDropHint(false);
+});
+window.addEventListener("drop", (e) => {
+  if (!carriesFiles(e)) return;
+  e.preventDefault();
+  showDropHint(false);
+  openLocalPdfs([...e.dataTransfer.files]);
+});
+
+const pdfInput = document.getElementById("pdf-file");
+document.getElementById("add-pdf").addEventListener("click", () => pdfInput.click());
+pdfInput.addEventListener("change", () => {
+  openLocalPdfs([...pdfInput.files]);
+  pdfInput.value = "";
+});
+
 /** A short message at the bottom of the window that goes away by itself. */
 function toast(message) {
-  const el = h("div", { class: "toast", role: "status" }, message);
+  const el = h("div", { class: "toast", role: "status" }, [message].flat());
   document.getElementById("overlay").append(el);
   setTimeout(() => el.remove(), 8000);
 }
@@ -141,9 +280,20 @@ class Pane {
     );
     this.mapBtn = h("button", { class: "icon-btn", title: "Citation map: this paper's sections, their topics, and the papers each one cites", "aria-label": "Citation map", "aria-pressed": "false", onclick: () => this.toggleMap() }, icon("map"));
     this.formatBtn = h("button", { class: "text-btn", hidden: true, onclick: () => this.switchFormat() }, "PDF pages");
+    this.projectBtn = h("button", { class: "icon-btn", "data-project-menu": true, title: "Add this paper to a project", "aria-label": "Add this paper to a project", onclick: () => {
+      if (!this.paper) return;
+      openProjectMenu(this.projectBtn.getBoundingClientRect(), {
+        title: this.title,
+        url: this.paper.webUrl || this.paper.url,
+        webUrl: this.paper.webUrl || this.paper.url,
+        arxivId: this.paper.arxivId || "",
+        nickname: this.nickname || "",
+      });
+    } }, icon("folder"));
     const tools = h("div", { class: "pane-tools" },
       this.formatBtn,
       zoomGroup,
+      this.projectBtn,
       this.mapBtn,
       this.splitBtn,
       h("button", { class: "icon-btn", title: "Open a second copy of this paper alongside", "aria-label": "Open a second copy alongside", onclick: () => app.openPaper(this.url, { after: this, via: "copy", title: this.title, nickname: this.nickname }) }, icon("duplicate")),
@@ -181,24 +331,27 @@ class Pane {
   }
 
   /** Pinch gestures fire many times a second: gather them and apply once per frame. */
-  pinchZoom(factor) {
+  pinchZoom(factor, view, point) {
     this.pendingZoom = clamp((this.pendingZoom ?? this.zoom) * factor, 0.3, 3);
+    // Zoom around the cursor, in the view the gesture is happening in.
+    this.pendingAnchor = point ? { view, ...point } : null;
     if (this.zoomTimer) return;
     this.zoomTimer = setTimeout(() => {
       this.zoomTimer = 0;
       const z = this.pendingZoom;
       this.pendingZoom = null;
-      this.setZoom(z, { step: 0.01 });
+      this.setZoom(z, { step: 0.01, anchor: this.pendingAnchor });
     }, 16);
   }
 
   /** Zoom this pane's paper (both views when split) without touching the rest of the app. */
-  setZoom(z, { step = 0.1 } = {}) {
+  setZoom(z, { step = 0.1, anchor = null } = {}) {
     this.zoom = Math.round(clamp(z, 0.3, 3) / step) * step;
     this.zoom = Math.round(this.zoom * 100) / 100;
     this.zoomLabel.textContent = `${Math.round(this.zoom * 100)}%`;
     hoverCard.close();
-    for (const view of this.views) view.setZoom(this.zoom);
+    // The view under the cursor zooms around it; any other view zooms around its own middle.
+    for (const view of this.views) view.setZoom(this.zoom, anchor?.view === view ? { x: anchor.x, y: anchor.y } : undefined);
     selection.reposition();
   }
 
@@ -280,7 +433,9 @@ class Pane {
       const asked = this.format || localStorage.getItem(FORMAT_KEY) || undefined;
       this.paper = await getPaper(this.url, asked);
       if (!panes.includes(this)) return;
-      this.originalLink.href = this.paper.webUrl || this.paper.url;
+      // A PDF from this computer has no page on the web to open.
+      this.originalLink.hidden = Boolean(this.paper.local);
+      if (!this.paper.local) this.originalLink.href = this.paper.webUrl || this.paper.url;
       this.renderFormatButton(asked);
       if (this.paper.kind === "html") {
         this.prepared = prepareHtml(this.paper);
@@ -288,10 +443,13 @@ class Pane {
       } else {
         this.loaded = await loadPdf(this.paper);
         // A title already read from the paper's web edition beats one guessed from PDF type sizes.
-        this.setTitle((this.format && this.title) || this.loaded.title || this.title || hostOf(this.paper.url));
+        this.setTitle((this.format && this.title) || this.loaded.title || this.paper.title || this.title || hostOf(this.paper.url));
       }
       await this.addView();
       this.clearState();
+      syncHighlights();
+      notes?.rescope();
+      announceNotes(this);
       if (this.paper.notice) this.showNotice(this.paper.notice, this.paper.publisherUrl);
       if (this.fromSearch && !this.recorded) {
         this.recorded = true;
@@ -398,6 +556,7 @@ class Pane {
     try {
       const view = await this.addView();
       view.scrollTop = this.views[0].scrollTop;
+      syncHighlights();
       return view;
     } finally {
       this.splitting = false;
@@ -437,6 +596,9 @@ class Pane {
     this.resizer.remove();
     panes.splice(panes.indexOf(this), 1);
     for (const pane of panes) if (pane.parent === this) pane.parent = this.parent;
+    if (activePane === this) activePane = null;
+    setActive(this.parent && panes.includes(this.parent) ? this.parent : panes.at(-1));
+    notes?.rescope();
     // Let the remaining panes share the space again.
     for (const pane of panes) pane.el.style.flex = "";
     if (!panes.length) {
@@ -461,6 +623,9 @@ const app = {
     welcome.hidden = true;
     const after = opts.after && panes.includes(opts.after) ? opts.after : null;
     const pane = new Pane({ url, via: opts.via, parent: after, title: opts.title, nickname: opts.nickname });
+    if (opts.format) pane.format = opts.format;
+    pane.el.addEventListener("pointerdown", () => setActive(pane));
+    setActive(pane);
     if (after) {
       // Directly right of the paper it came from.
       after.el.after(pane.resizer, pane.el);
@@ -470,13 +635,21 @@ const app = {
       panes.push(pane);
     }
     if (panes.length === 1) history.replaceState(null, "", `?url=${encodeURIComponent(url)}`);
-    pane.load();
+    pane.loading = pane.load();
     requestAnimationFrame(() => pane.el.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" }));
     return pane;
   },
 };
 
 const historyPanel = initHistory(app);
+initGraph(app);
+notes = initNotes({
+  getMode: () => mode,
+  openPaper: (url, opts) => app.openPaper(url, opts),
+  onChange: () => syncHighlights(),
+  onReveal: (note) => revealNote(note),
+  getScope: noteScope,
+});
 
 // Every link that leaves the app ("Browser ↗", an author's homepage, the original paper…)
 // opens in the reader's default browser rather than in a tab next to the app.
@@ -495,7 +668,7 @@ for (const button of document.querySelectorAll(".example")) {
 
 const modeAvailable = (m) => m === "off" || (m === "claude" ? Boolean(status.ai.backend) : status.extractive.available);
 
-/** What the server's Claude calls have added up to since it started. */
+/** What the server's AI calls have added up to since it started. */
 function usageLine() {
   const t = status.usage?.totals;
   if (!t?.calls) return " None used since the server started.";
@@ -505,7 +678,7 @@ function usageLine() {
 function renderMode() {
   const tips = {
     claude: status.ai.backend
-      ? `Claude writes nicknames and summaries (${status.ai.label}). Uses Claude tokens.${usageLine()}`
+      ? `${aiName()} writes nicknames and summaries (${status.ai.label}). Uses ${aiName()} tokens. Change the AI in Settings.${usageLine()}`
       : `Unavailable: ${status.ai.label || "checking…"}.`,
     extractive: status.extractive.available
       ? "No AI, no tokens. Cards show the paper's abstract; highlighting text picks out its key sentences, word for word."
@@ -514,6 +687,8 @@ function renderMode() {
   };
   for (const button of modeEl.querySelectorAll("button")) {
     const m = button.dataset.mode;
+    // The first choice is named after the AI in use: Claude, or ChatGPT.
+    if (m === "claude") button.textContent = aiName();
     button.disabled = !modeAvailable(m);
     button.setAttribute("aria-checked", String(m === mode));
     button.title = tips[m];
@@ -532,12 +707,14 @@ function setMode(next, { save = true } = {}) {
 }
 
 // Refresh the usage figures in the tooltip whenever the pointer arrives.
-modeEl.addEventListener("mouseenter", () => {
-  getStatus().then((result) => {
-    status = result;
-    renderMode();
-  }).catch(() => {});
-});
+const refreshStatus = () => getStatus().then((result) => {
+  status = result;
+  setAiName(result.ai?.name);
+  renderMode();
+}).catch(() => {});
+modeEl.addEventListener("mouseenter", refreshStatus);
+// The AI provider was changed in Settings.
+document.addEventListener("papertrail:provider-changed", refreshStatus);
 
 modeEl.addEventListener("click", (e) => {
   const button = e.target.closest("button[data-mode]");
@@ -547,6 +724,7 @@ modeEl.addEventListener("click", (e) => {
 getStatus()
   .then((result) => {
     status = result;
+    setAiName(result.ai?.name);
     // Keep the reader's last choice when it still works; otherwise the best mode on offer.
     const saved = localStorage.getItem(MODE_KEY);
     setMode(saved && modeAvailable(saved) ? saved : ["claude", "extractive", "off"].find(modeAvailable), { save: false });

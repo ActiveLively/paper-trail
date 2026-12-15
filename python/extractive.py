@@ -1,7 +1,7 @@
 """Extractive summaries without any AI model.
 
 Reads {"text": "..."} as JSON on stdin and writes
-{"sentences": [...], "total": N, "method": "LexRank"} on stdout.
+{"sentences": [...], "total": N, "method": "LexRank", "contributions": [...]} on stdout.
 
 LexRank (from the sumy package) scores each sentence by how much it has in
 common with the others and returns the most central ones, word for word and
@@ -63,6 +63,25 @@ class PaperTokenizer:
         return tuple(_WORD_RE.findall(_MATH_RE.sub(" ", sentence)))
 
 
+# Sentences in which a paper says what it contributes.
+_CONTRIBUTION_RE = re.compile(
+    r"\b(contributions?\b"
+    r"|we (also |further |first |then )?(propose|introduce|present|show|demonstrate|develop|design|release|provide|achieve|establish|find|prove|derive|evaluate)\b"
+    r"|our (main |key |primary |core )?(contributions?|findings?|results?|approach|method|model|framework|analysis) (is|are|shows?|achieves?|outperforms?)\b"
+    r"|in this (work|paper|article),? we\b"
+    r"|this (work|paper|article) (proposes|introduces|presents|shows|demonstrates|makes)\b)",
+    re.IGNORECASE,
+)
+MAX_CONTRIBUTIONS = 10
+
+
+def stated_contributions(sentences, already):
+    """Sentences that state a contribution, in order and unchanged, skipping ones already chosen."""
+    chosen = set(already)
+    found = [s for s in sentences if s not in chosen and _CONTRIBUTION_RE.search(s)]
+    return found[:MAX_CONTRIBUTIONS]
+
+
 def how_many(count):
     """Sentences to keep for a selection of `count` sentences."""
     if count <= 7:
@@ -84,7 +103,7 @@ def summarize(text):
     total = len(candidates)
     if total <= 3:
         # Too short to rank: there is nothing to leave out.
-        return {"sentences": candidates or everything, "total": max(total, len(everything)), "method": "none"}
+        return {"sentences": candidates or everything, "total": max(total, len(everything)), "method": "none", "contributions": []}
 
     objects = [Sentence(s, tokenizer) for s in candidates]
     order = {id(obj): i for i, obj in enumerate(objects)}
@@ -92,7 +111,9 @@ def summarize(text):
     summarizer.stop_words = get_stop_words("english")
     picked = summarizer(ObjectDocumentModel([Paragraph(objects)]), how_many(total))
     indexes = sorted(order[id(obj)] for obj in picked)
-    return {"sentences": [candidates[i] for i in indexes], "total": total, "method": "LexRank"}
+    sentences = [candidates[i] for i in indexes]
+    # Ranking by centrality tends to skip the sentences that say what the paper adds; list those too.
+    return {"sentences": sentences, "total": total, "method": "LexRank", "contributions": stated_contributions(candidates, sentences)}
 
 
 def main():

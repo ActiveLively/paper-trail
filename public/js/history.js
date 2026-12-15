@@ -2,7 +2,7 @@
 // was shown or made for (the server keeps the last ~100).
 
 import { h, truncate, hostOf } from "./util.js";
-import { getHistory, removeHistory, authorPapers } from "./api.js";
+import { getStatus, getHistory, removeHistory, authorPapers, projectAction, saveSettings } from "./api.js";
 import { renderSummary, authorDetails } from "./cards.js";
 import { renderRich } from "./math.js";
 
@@ -55,7 +55,10 @@ export function initHistory(app) {
   const button = document.getElementById("history-btn");
   const panel = document.getElementById("history");
   const recents = document.getElementById("recents");
-  let data = { searches: [], papers: [], authors: [] };
+  let data = { searches: [], papers: [], authors: [], projects: [], settings: {} };
+  const openProjects = new Set(); // which projects are expanded
+  const homeProjects = document.getElementById("home-projects");
+  const projectsButton = document.getElementById("projects-btn");
   let tab = "searches";
   let filter = "";
 
@@ -67,7 +70,7 @@ export function initHistory(app) {
   // ------------------------------------------------------------ rows
 
   function searchRow(entry, { removable }) {
-    const where = /^https?:/i.test(entry.url) ? hostOf(entry.url) : entry.query;
+    const where = /^https?:/i.test(entry.url) ? hostOf(entry.url) : /^local:/.test(entry.url) ? "from your computer" : entry.query;
     return h("div", { class: "hist-row" },
       h("button", { class: "hist-main", onclick: () => open(entry.url) },
         h("span", { class: "hist-title" }, entry.title || truncate(entry.query || entry.url, 90)),
@@ -157,6 +160,66 @@ export function initHistory(app) {
     );
   }
 
+  function projectSection(project) {
+    const rows = project.papers.map((paper) => h("div", { class: "hist-row" },
+      h("button", { class: "hist-main", onclick: () => open(paper.url, { title: paper.title, nickname: paper.nickname }) },
+        h("span", { class: "hist-title" }, paper.title || paper.url),
+        h("span", { class: "hist-sub" }, [
+          paper.authors?.length ? `${paper.authors.slice(0, 2).join(", ")}${paper.authors.length > 2 ? ", et al." : ""}` : null,
+          paper.year,
+          paper.arxivId ? "arXiv" : /^local:/.test(paper.url) ? "from your computer" : hostOf(paper.url),
+        ].filter(Boolean).join(" · ")),
+      ),
+      h("button", { class: "hist-remove", title: "Remove from this project", "aria-label": "Remove from this project", onclick: () => update(projectAction({ action: "remove", id: project.id, paperId: paper.id })) }, "×"),
+    ));
+
+    // Renaming swaps the title for a text box in place.
+    const nameEl = h("span", { class: "map-section-title" }, project.name);
+    const rename = h("button", { class: "btn quiet", onclick: () => {
+      const box = h("input", { class: "hist-filter", type: "text", value: project.name, maxlength: "80", "aria-label": "Project name" });
+      const save = () => (box.value.trim() && box.value.trim() !== project.name ? update(projectAction({ action: "rename", id: project.id, name: box.value.trim() })) : renderPanel());
+      box.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") save();
+        if (e.key === "Escape") {
+          e.stopPropagation();
+          renderPanel();
+        }
+      });
+      box.addEventListener("blur", save);
+      rename.closest(".hist-foot").replaceChildren(box);
+      box.focus();
+      box.select();
+    } }, "Rename");
+
+    const section = h("details", { class: "map-section hist-project" },
+      h("summary", {}, nameEl, h("span", { class: "map-count" }, `${project.papers.length} ${project.papers.length === 1 ? "paper" : "papers"}`)),
+      h("div", { class: "map-section-body" },
+        rows.length ? rows : h("p", { class: "card-note" }, "Empty. Add papers with the folder button on an open paper, or Project on a reference card."),
+        h("div", { class: "hist-foot" },
+          rows.length > 1 && h("button", { class: "btn", title: "Open these papers side by side (up to six)", onclick: () => {
+            hide();
+            for (const paper of project.papers.slice(0, 6)) app.openPaper(paper.url, { title: paper.title, nickname: paper.nickname });
+          } }, "Open all"),
+          rename,
+          confirmButton("Delete project", () => update(projectAction({ action: "delete", id: project.id }))),
+        ),
+      ),
+    );
+    section.open = openProjects.has(project.id);
+    section.addEventListener("toggle", () => (section.open ? openProjects.add(project.id) : openProjects.delete(project.id)));
+    return section;
+  }
+
+  function newProjectForm() {
+    const box = h("input", { class: "hist-filter", type: "text", placeholder: "New project name", "aria-label": "New project name", maxlength: "80" });
+    const form = h("form", { class: "project-new" }, box, h("button", { type: "submit", class: "btn" }, "Create"));
+    form.addEventListener("submit", (e) => {
+      e.preventDefault();
+      if (box.value.trim()) update(projectAction({ action: "create", name: box.value.trim() }));
+    });
+    return form;
+  }
+
   // ------------------------------------------------------------ panel
 
   function renderPanel() {
@@ -177,6 +240,15 @@ export function initHistory(app) {
       );
     }
 
+    if (tab === "projects") {
+      return body.replaceChildren(
+        newProjectForm(),
+        data.projects.length
+          ? h("div", { class: "hist-list" }, data.projects.map(projectSection))
+          : h("p", { class: "hist-empty" }, "Projects are folders for papers that belong together. Create one here, then add papers with the folder button on an open paper or the Project button on a reference card."),
+      );
+    }
+
     if (tab === "authors") {
       if (!data.authors.length) {
         return body.replaceChildren(h("p", { class: "hist-empty" }, "Highlight an author's name in a paper and choose Author, then Track author. The people you track are listed here with their affiliation, topics, links and latest papers."));
@@ -188,7 +260,7 @@ export function initHistory(app) {
     }
 
     if (!data.papers.length) {
-      return body.replaceChildren(h("p", { class: "hist-empty" }, "Hover a citation or summarize a highlight, and the paper is added to this index with its summary. The last 100 papers are kept."));
+      return body.replaceChildren(h("p", { class: "hist-empty" }, `Hover a citation or summarize a highlight, and the paper is added to this index with its summary. The last ${data.settings.maxPapers || 250} papers are kept; change that in Settings.`));
     }
     const needle = filter.trim().toLowerCase();
     const shown = needle
@@ -223,15 +295,34 @@ export function initHistory(app) {
     );
   }
 
+  /** Projects on the welcome screen: one click to see what is in each. */
+  function renderHomeProjects() {
+    if (!homeProjects) return;
+    homeProjects.hidden = !data.projects.length;
+    if (homeProjects.hidden) return;
+    homeProjects.replaceChildren(
+      h("div", { class: "recents-head" },
+        h("span", { class: "examples-label" }, "Projects"),
+        h("button", { class: "link-btn", onclick: () => show("projects") }, "All projects"),
+      ),
+      h("div", { class: "home-project-list" }, data.projects.slice(0, 8).map((project) =>
+        h("button", { class: "home-project", onclick: () => {
+          openProjects.add(project.id);
+          show("projects");
+        } }, h("b", {}, project.name), h("span", {}, String(project.papers.length))))),
+    );
+  }
+
   function render() {
     renderRecents();
+    renderHomeProjects();
     if (!panel.hidden) renderPanel();
   }
 
   async function update(promise) {
     try {
       const next = await promise;
-      data = { searches: next.searches || [], papers: next.papers || [], authors: next.authors || [] };
+      data = { searches: next.searches || [], papers: next.papers || [], authors: next.authors || [], projects: next.projects || [], settings: next.settings || {} };
     } catch (err) {
       console.error("History request failed", err);
     }
@@ -253,7 +344,8 @@ export function initHistory(app) {
     button.setAttribute("aria-expanded", "false");
   }
 
-  button.addEventListener("click", () => (panel.hidden ? show() : hide()));
+  button.addEventListener("click", () => (panel.hidden ? show(tab === "projects" ? "searches" : undefined) : hide()));
+  projectsButton?.addEventListener("click", () => (!panel.hidden && tab === "projects" ? hide() : show("projects")));
   panel.querySelector(".hist-close").addEventListener("click", hide);
   for (const t of panel.querySelectorAll("[data-tab]")) {
     t.addEventListener("click", () => {
@@ -265,6 +357,86 @@ export function initHistory(app) {
     // Esc closes a card first; the panel only when nothing is floating above it.
     if (e.key === "Escape" && !panel.hidden && !document.querySelector("#overlay .card")) hide();
   });
+
+  // ------------------------------------------------------------ settings
+
+  const settingsButton = document.getElementById("settings-btn");
+  let settingsCard = null;
+  const closeSettings = () => {
+    settingsCard?.remove();
+    settingsCard = null;
+  };
+  settingsButton?.addEventListener("click", async () => {
+    if (settingsCard) return closeSettings();
+    await refresh();
+    const limit = data.settings.maxPapers || 250;
+    const box = h("input", { type: "number", min: "10", max: "5000", step: "10", value: String(limit), id: "setting-max-papers" });
+    const status = h("div", { class: "card-note" }, `${data.papers.length} saved now. A smaller number removes the papers you saw longest ago.`);
+    const form = h("form", { class: "settings-row" },
+      h("label", { for: "setting-max-papers" }, "Papers kept in the summaries index"),
+      box,
+      h("button", { type: "submit", class: "btn primary" }, "Save"),
+    );
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        const next = await saveSettings({ maxPapers: Number(box.value) });
+        await update(Promise.resolve(next));
+        status.classList.remove("warn");
+        status.textContent = `Saved. Keeping the last ${data.settings.maxPapers} papers (${data.papers.length} saved now).`;
+      } catch (err) {
+        status.classList.add("warn");
+        status.textContent = err.message;
+      }
+    });
+    // Which AI writes summaries, definitions, explanations and chat replies.
+    const providerNote = h("div", { class: "card-note" });
+    const providerRow = h("div", { class: "settings-row settings-provider" }, h("span", {}, "AI for summaries and chat"));
+    const paintProviders = async () => {
+      const { ai } = await getStatus();
+      const choices = [{ id: "auto", name: "Auto", available: true, label: "Claude when it is available, otherwise ChatGPT" }, ...(ai.providers || [])];
+      const chosen = data.settings.provider || "auto";
+      providerRow.replaceChildren(h("span", {}, "AI for summaries and chat"), h("div", { class: "seg", role: "radiogroup" }, choices.map((c) => h("button", {
+        type: "button", role: "radio", "aria-checked": String(c.id === chosen), disabled: !c.available,
+        title: c.available ? c.label : `Unavailable: ${c.label}`,
+        onclick: async () => {
+          try {
+            await update(saveSettings({ provider: c.id }));
+            document.dispatchEvent(new CustomEvent("papertrail:provider-changed"));
+            await paintProviders();
+          } catch (err) {
+            providerNote.textContent = err.message;
+          }
+        },
+      }, c.name))));
+      providerNote.textContent = ai.backend
+        ? `In use: ${ai.label}.${ai.provider === "openai" ? " The OpenAI path has not been tested by this app's author." : ""}`
+        : `No AI available: ${ai.label}.`;
+    };
+    paintProviders().catch(() => {});
+    settingsCard = h("div", { class: "card settings-card", role: "dialog", "aria-label": "Settings" },
+      h("div", { class: "project-menu-head" }, "Settings"),
+      form,
+      status,
+      providerRow,
+      providerNote,
+    );
+    document.getElementById("overlay").append(settingsCard);
+    const rect = settingsButton.getBoundingClientRect();
+    settingsCard.style.top = `${rect.bottom + 6}px`;
+    settingsCard.style.left = `${Math.max(8, Math.min(rect.right - settingsCard.offsetWidth, window.innerWidth - settingsCard.offsetWidth - 8))}px`;
+    box.focus();
+    box.select();
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (settingsCard && !settingsCard.contains(e.target) && !settingsButton.contains(e.target)) closeSettings();
+  }, true);
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && settingsCard) {
+      e.stopImmediatePropagation();
+      closeSettings();
+    }
+  }, true);
 
   // An author was tracked or untracked from a card.
   document.addEventListener("papertrail:history-changed", refresh);

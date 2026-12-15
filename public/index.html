@@ -16,14 +16,23 @@
       <span>Paper Trail</span>
     </a>
     <form class="open-form" id="open-form" autocomplete="off">
-      <input id="open-input" type="text" spellcheck="false" autocomplete="off"
+      <div class="search-field">
+        <input id="open-input" type="text" spellcheck="false" autocomplete="off"
              placeholder="Search by title or author, or paste a link, arXiv ID or DOI"
              aria-label="Search by title or author, or paste a link, arXiv ID or DOI"
              role="combobox" aria-expanded="false" aria-controls="suggest" aria-autocomplete="list">
+        <button type="button" class="add-pdf" id="add-pdf" aria-label="Open a PDF from your computer"
+                title="Open a PDF from your computer. Click to choose one, or drop a PDF anywhere in this window.">+</button>
+        <input type="file" id="pdf-file" accept="application/pdf,.pdf" multiple hidden>
+      </div>
       <button type="submit" class="btn primary">Open</button>
       <div class="suggest" id="suggest" role="listbox" aria-label="Matching papers" hidden></div>
     </form>
+    <button type="button" class="btn" id="projects-btn" title="Your projects: folders of papers grouped together">Projects</button>
+    <button type="button" class="btn" id="map-btn" aria-pressed="false" title="Paper map: a web of your papers and how they relate">Map</button>
+    <button type="button" class="btn" id="notes-btn" aria-pressed="false" title="Notes sidebar: kept definitions, explanations and summaries, with follow-ups nested under them">Notes <span class="count"></span></button>
     <button type="button" class="btn" id="history-btn" aria-expanded="false" aria-controls="history" title="Recent searches and the index of summarized papers">History</button>
+    <button type="button" class="icon-btn" id="settings-btn" data-project-menu aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M12 3v2.500M12 18.500V21M3 12h2.500M18.500 12H21M5.600 5.600l1.800 1.800M16.600 16.600l1.800 1.800M5.600 18.400l1.800-1.800M16.600 7.400l1.800-1.800"/></svg></button>
     <div class="mode" id="mode" role="radiogroup" aria-label="Summaries">
       <span class="mode-label">Summaries</span>
       <button type="button" role="radio" data-mode="claude" aria-checked="false" disabled>Claude</button>
@@ -32,6 +41,7 @@
     </div>
   </header>
 
+  <div class="stage">
   <main class="workspace" id="workspace">
     <section class="welcome" id="welcome">
       <h1>Read a paper without losing your place.</h1>
@@ -42,6 +52,7 @@
         <button class="example" data-url="https://arxiv.org/abs/1512.03385"><b>Deep Residual Learning for Image Recognition</b><span>arXiv · HTML</span></button>
         <button class="example" data-url="https://aclanthology.org/N19-1423/"><b>BERT</b><span>ACL Anthology · PDF</span></button>
       </div>
+      <div class="recents" id="home-projects" hidden></div>
       <div class="recents" id="recents" hidden></div>
       <ul class="howto">
         <li><kbd>hover</kbd> a citation, figure or section link for a preview card</li>
@@ -53,10 +64,31 @@
     </section>
   </main>
 
+  <aside class="notes" id="notes" aria-label="Notes" hidden>
+    <div class="notes-resizer" id="notes-resizer" title="Drag to resize"></div>
+    <header class="notes-head">
+      <div class="notes-title-row">
+        <span class="notes-title">Notes</span>
+        <button type="button" class="btn quiet" id="notes-collapse">Collapse all</button>
+        <button type="button" class="btn quiet" id="notes-clear">Clear</button>
+        <button type="button" class="icon-btn" id="notes-close" aria-label="Hide notes" title="Hide notes">×</button>
+      </div>
+      <label class="notes-capture" title="When ticked, Define, Explain, Summarize and Author put their result straight into this sidebar instead of a floating card">
+        <input type="checkbox" id="notes-capture"> Open new results here
+      </label>
+      <label class="notes-capture" title="Tick to see every paper's notes, not only this paper's.">
+        <input type="checkbox" id="notes-all"> All papers
+      </label>
+    </header>
+    <div class="notes-list" id="notes-list"></div>
+  </aside>
+  </div>
+
   <aside class="history" id="history" aria-label="History" hidden>
     <header class="hist-head">
       <div class="hist-tabs" role="tablist">
-        <button type="button" role="tab" data-tab="searches" aria-selected="true">Recent searches <span class="count"></span></button>
+        <button type="button" role="tab" data-tab="projects" aria-selected="false">Projects <span class="count"></span></button>
+        <button type="button" role="tab" data-tab="searches" aria-selected="true">Searches <span class="count"></span></button>
         <button type="button" role="tab" data-tab="papers" aria-selected="false">Summaries <span class="count"></span></button>
         <button type="button" role="tab" data-tab="authors" aria-selected="false">Authors <span class="count"></span></button>
       </div>
@@ -64,6 +96,24 @@
     </header>
     <div class="hist-body"></div>
   </aside>
+
+  <section class="graph" id="graph" aria-label="Paper map" hidden>
+    <header class="graph-head">
+      <div class="graph-title">Paper map <span id="graph-count"></span></div>
+      <label>Show <select id="graph-filter"><option value="all">All papers</option></select></label>
+      <label><input type="checkbox" id="graph-authors" checked> Shared authors</label>
+      <label><input type="checkbox" id="graph-lonely" checked> Unconnected papers</label>
+      <button type="button" class="icon-btn" id="graph-close" aria-label="Close the map" title="Close (Esc)">×</button>
+    </header>
+    <div class="graph-body">
+      <svg id="graph-svg" role="img" aria-label="Web of related papers"></svg>
+      <p class="graph-empty" id="graph-empty" hidden></p>
+      <aside class="graph-side" id="graph-side" hidden></aside>
+      <div class="graph-legend" id="graph-legend"></div>
+    </div>
+  </section>
+
+  <div class="drop-hint" id="drop-hint" hidden><div>Drop a PDF to open it</div></div>
 
   <div id="overlay"></div>
   <script type="module" src="/js/app.js"></script>

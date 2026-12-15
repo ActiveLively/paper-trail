@@ -2,7 +2,8 @@
 // "Summarize" button that follows a text selection, and the summary card.
 // Everything is positioned in viewport coordinates inside #overlay.
 
-import { h, clamp, truncate, icon } from "./util.js";
+import { h, clamp, truncate , aiName } from "./util.js";
+import { chatView, stopChat } from "./chat.js";
 import { streamSummary, extractSummary, defineTerm, streamConcept, recordHistory, lookupAuthor, trackAuthor, removeHistory } from "./api.js";
 import { renderRich } from "./math.js";
 
@@ -123,14 +124,82 @@ export const hoverCard = {
 
 // ---------------------------------------------------------------- selection → summary
 
+// The notes sidebar plugs in here (see notes.js): results can be kept there, and
+// highlight actions can run there instead of opening a card.
+let sidebar = null;
+export function connectSidebar(api) {
+  sidebar = api;
+}
+
+/**
+ * A card's "Send to sidebar" button. It works at any moment: pressed before the result
+ * has arrived, the note appears in the sidebar as loading and fills in as the card's
+ * request (which carries on after the card closes) delivers.
+ * @param {object} start  what is known from the start: kind, title, quote, paper, anchor
+ */
+function sidebarHandoff(start) {
+  const data = { ...start };
+  let note = null; // the sidebar's handle on the note, once sent
+  let finished = false;
+  const button = h("button", {
+    class: "btn",
+    hidden: !sidebar,
+    title: "Move this to the notes sidebar, where you can highlight it to dig further. Works while it is still loading.",
+    onclick: () => {
+      if (finished) sidebar.add({ ...data });
+      else note = sidebar.adopt({ ...data });
+      closeSummary({ keepRunning: !finished });
+    },
+  }, "Send to sidebar");
+  return {
+    button,
+    /** Was it sent while still loading? Then results go to the sidebar, not the (closed) card. */
+    get sent() {
+      return Boolean(note);
+    },
+    update(fields) {
+      Object.assign(data, fields);
+      note?.update(fields);
+    },
+    finish(fields = {}) {
+      Object.assign(data, fields);
+      finished = true;
+      note?.finish(fields);
+    },
+  };
+}
+
+/**
+ * What can be done with a highlighted piece of text.
+ * @returns {{kind: "term" | "passage" | "math", name: string} | null} null when nothing is offered
+ */
+export function classifySelection(text, mode) {
+  // A few words are a term to define or look up; anything longer is a passage to summarize.
+  const isTerm = text.length <= 80 && text.split(/\s+/).length <= 8 && /\p{L}{2}/u.test(text) && !/[.!?]\s/.test(text);
+  const looksMath = mode === "claude" && /\$[^$]+\$|\\[a-zA-Z]{2,}|[=≤≥≈∝∑∏∫∂∇√∈]/u.test(text);
+  if (!isTerm && !looksMath && text.length < 20) return null;
+  // Two to four capitalised words with nothing else in them read as a person's name.
+  const cleaned = isTerm ? text.replace(/[\d*†‡§¶,;]+/g, " ").replace(/\s+/g, " ").trim() : "";
+  const isName = /^(\p{Lu}[\p{L}'’.-]*\s+){1,3}\p{Lu}[\p{L}'’-]+$/u.test(cleaned) && cleaned.length <= 40;
+  // With summaries off, the only thing offered is an author's profile, which uses no AI.
+  if (mode === "off" && !isName) return null;
+  // A short selection that is mathematics is an equation to explain, not a term to look up.
+  // (Only Claude can explain one; without it the selection is treated as before.)
+  const isMath = mode === "claude" && text.length <= 300 && /\$[^$]+\$|\\[a-zA-Z]{2,}|[=≤≥≈∝∑∏∫∂∇√∈]|[α-ωΑ-Ω]/u.test(text) && !/[.!?]\s+\p{Lu}/u.test(text);
+  if (isMath && !isName) return { kind: "math", name: "" };
+  return { kind: isTerm ? "term" : "passage", name: isName ? cleaned : "" };
+}
+
 let selButton = null;
 let selRectFn = null;
+let selKeys = {}; // shortcut letter -> action, for the buttons currently showing
 let summary = null; // { el, abort }
 
 function hideSelectionButton() {
   selButton?.remove();
   selButton = null;
   selRectFn = null;
+  selKeys = {};
 }
 
 function placeSelectionButton() {
@@ -164,18 +233,20 @@ export function renderSummary(text, streaming) {
   return html;
 }
 
-function closeSummary() {
+function closeSummary({ keepRunning = false } = {}) {
   if (!summary) return;
-  summary.abort.abort();
+  // A result sent to the sidebar while still loading keeps its request going.
+  if (!keepRunning) summary.abort.abort();
   summary.el.remove();
   summary = null;
 }
 
-function openSummary(rect, { text, paperTitle, mode, paper }) {
+function openSummary(rect, { text, paperTitle, mode, paper, anchor, context, task = "summarize" }) {
   closeSummary();
-  const isExtractive = mode === "extractive";
+  const explaining = task === "explain";
+  const isExtractive = mode === "extractive" && !explaining;
   const parts = makeCard("summary-card pinned");
-  parts.kickerText.textContent = isExtractive ? "Key sentences from your selection" : "Summary of your selection";
+  parts.kickerText.textContent = explaining ? "Explanation of your selection" : isExtractive ? "Key sentences from your selection" : "Summary of your selection";
   const quote = h("div", { class: "summary-quote", html: renderRich(truncate(text, 220)) });
   const waiting = () => h("div", { class: "skeleton" }, h("i"), h("i"), h("i"));
   const out = h("div", { class: "summary-text" }, waiting());
@@ -191,27 +262,28 @@ function openSummary(rect, { text, paperTitle, mode, paper }) {
 
   const abort = new AbortController();
   summary = { el: parts.el, abort };
-  parts.closeBtn.addEventListener("click", closeSummary);
+  parts.closeBtn.addEventListener("click", () => closeSummary());
+
+  const handoff = sidebarHandoff({ kind: explaining ? "walkthrough" : "summary", title: truncate(text, 70), quote: text, paper, anchor });
+  parts.actions.append(handoff.button);
 
   let finalText = "";
   const runClaude = async () => {
-    finalText = await streamSummary({ text, paperTitle }, (soFar) => {
-      out.innerHTML = renderSummary(soFar.replace(/\n\n\[error\][\s\S]*$/, ""), true);
+    finalText = await streamSummary({ text, paperTitle, task, context }, (soFar) => {
+      const shown = soFar.replace(/\n\n\[error\][\s\S]*$/, "");
+      out.innerHTML = renderSummary(shown, true);
+      handoff.update({ text: shown });
     }, abort.signal);
     out.innerHTML = renderSummary(finalText, false);
-    note.textContent = "Written by Claude.";
-    recordHistory({ type: "highlight", ...paper, quote: text, summary: finalText, method: "claude" });
+    note.textContent = `Written by ${aiName()}.`;
+    recordHistory({ type: "highlight", ...paper, quote: explaining ? `Explained: ${text}` : text, summary: finalText, method: "claude" });
   };
   const runExtractive = async () => {
     const result = await extractSummary({ text }, abort.signal);
-    out.replaceChildren(h("ul", {}, result.sentences.map((s) => h("li", { html: renderRich(s) }))));
-    finalText = result.sentences.join("\n");
-    note.textContent = result.method === "none"
-      ? "Your selection is too short to rank, so this is all of it. No AI was used."
-      : `${result.sentences.length} of ${result.total} sentences, chosen by LexRank and quoted word for word. No AI was used.`;
-    if (result.method !== "none") {
-      recordHistory({ type: "highlight", ...paper, quote: text, summary: result.sentences.map((s) => `- ${s}`).join("\n"), method: "lexrank" });
-    }
+    out.innerHTML = renderSummary(result.text, false);
+    finalText = result.text;
+    note.textContent = result.sourceLine;
+    if (result.method !== "none") recordHistory({ type: "highlight", ...paper, quote: text, summary: result.text, method: "lexrank" });
   };
   const run = async () => {
     copyBtn.disabled = againBtn.disabled = true;
@@ -219,10 +291,13 @@ function openSummary(rect, { text, paperTitle, mode, paper }) {
     try {
       await (isExtractive ? runExtractive() : runClaude());
       copyBtn.disabled = false;
+      handoff.finish({ text: finalText, sourceLine: note.textContent, error: "" });
     } catch (err) {
       if (abort.signal.aborted) return;
       out.innerHTML = err.partial ? renderSummary(err.partial, false) : "";
       out.append(h("p", { class: "summary-error" }, err.message));
+      // Sent to the sidebar while loading: the failure shows there. Otherwise there is nothing worth keeping.
+      if (handoff.sent) handoff.finish({ text: err.partial || "", error: err.message });
     }
     againBtn.disabled = false;
     if (summary?.el === parts.el) placeNear(parts.el, rect);
@@ -249,12 +324,18 @@ function openSlotCard(rect, kicker) {
   overlay.append(parts.el);
   const abort = new AbortController();
   summary = { el: parts.el, abort };
-  parts.closeBtn.addEventListener("click", closeSummary);
+  parts.closeBtn.addEventListener("click", () => closeSummary());
   const reflow = () => summary?.el === parts.el && placeNear(parts.el, rect);
   return { ...parts, abort, reflow, alive: () => summary?.el === parts.el };
 }
 
-const SOURCE_NOTE = { claude: "Written by Claude for this passage.", wiktionary: "From Wiktionary", wikipedia: "From Wikipedia" };
+const SOURCE_NOTE = {
+  get claude() {
+    return `Written by ${aiName()} for this passage.`;
+  },
+  wiktionary: "From Wiktionary",
+  wikipedia: "From Wikipedia",
+};
 
 /** "From Wikipedia: Article ↗" for looked-up text; plain text otherwise. */
 function sourceNote(result) {
@@ -263,30 +344,43 @@ function sourceNote(result) {
   return [`${SOURCE_NOTE[result.source]}: `, h("a", { href: result.url, target: "_blank", rel: "noopener" }, `${result.title} ↗`), ". No AI was used."];
 }
 
-function openDefinition(rect, { text, context, about, paperTitle, mode, paper }) {
+/** The source of a looked-up text, in the shape a note stores. */
+export function sourceFields(result) {
+  if (result.source === "claude") return { sourceLine: SOURCE_NOTE.claude, sourceLabel: "", sourceUrl: "" };
+  return { sourceLine: `${SOURCE_NOTE[result.source] || ""}${result.url ? ":" : "."}`, sourceLabel: result.url ? result.title || "" : "", sourceUrl: result.url || "" };
+}
+
+function openDefinition(rect, { text, context, about, paperTitle, mode, paper, anchor }) {
   const card = openSlotCard(rect, "Definition");
   const out = h("div", { class: "summary-text" }, waitingLines());
   const note = h("div", { class: "card-note" });
   card.body.append(h("h3", { class: "card-title" }, text), out, note);
+  const handoff = sidebarHandoff({ kind: "define", title: text, paper, anchor });
+  card.actions.append(handoff.button);
   card.reflow();
 
   defineTerm({ concept: text, context, about, paperTitle, mode }, card.abort.signal)
     .then((result) => {
       if (!result.text) {
-        out.replaceChildren(h("p", { class: "summary-error" }, result.error || "No dictionary or encyclopedia entry was found for this term."));
+        const message = result.error || "No dictionary or encyclopedia entry was found for this term.";
+        out.replaceChildren(h("p", { class: "summary-error" }, message));
+        handoff.finish({ error: message });
         return;
       }
       out.innerHTML = renderSummary(result.text, false);
       note.replaceChildren(...[sourceNote(result)].flat());
       recordHistory({ type: "highlight", ...paper, quote: `Definition: ${text}`, summary: result.text, method: result.source === "claude" ? "claude" : "wikipedia" });
+      handoff.finish({ text: result.text, ...sourceFields(result) });
     })
     .catch((err) => {
-      if (!card.abort.signal.aborted) out.replaceChildren(h("p", { class: "summary-error" }, err.message));
+      if (card.abort.signal.aborted) return;
+      out.replaceChildren(h("p", { class: "summary-error" }, err.message));
+      handoff.finish({ error: err.message });
     })
     .finally(card.reflow);
 }
 
-function relatedRow(p, openBeside) {
+export function relatedRow(p, openBeside) {
   const target = p.openUrl || p.webUrl;
   const meta = [
     p.authors?.length ? `${p.authors.slice(0, 2).join(", ")}${p.authors.length > 2 ? ", et al." : ""}` : null,
@@ -304,42 +398,53 @@ function relatedRow(p, openBeside) {
   );
 }
 
-function openConcept(rect, { text, context, about, paperTitle, mode, paper, openBeside }) {
+function openConcept(rect, { text, context, about, paperTitle, mode, paper, anchor, openBeside }) {
   const card = openSlotCard(rect, "Concept");
   const explain = h("div", { class: "summary-text" }, waitingLines());
   const explainNote = h("div", { class: "card-note" });
   const list = h("div", { class: "rel-list" }, waitingLines());
   const listNote = h("div", { class: "card-note" });
   card.body.append(h("h3", { class: "card-title" }, text), explain, explainNote, h("h4", { class: "card-subhead" }, "Related papers"), list, listNote);
+  const handoff = sidebarHandoff({ kind: "explain", title: text, paper, anchor, text: "", papers: [], papersLine: "" });
+  card.actions.append(handoff.button);
   card.reflow();
 
   const onEvent = (event) => {
-    if (!card.alive()) return;
+    // Once sent to the sidebar the card is gone, but its results are still wanted.
+    if (!card.alive() && !handoff.sent) return;
     if (event.type === "explanation") {
       if (event.text) {
+        handoff.update({ text: event.text, ...sourceFields(event) });
         explain.innerHTML = renderSummary(event.text, false);
         explainNote.replaceChildren(...[sourceNote(event)].flat());
         recordHistory({ type: "highlight", ...paper, quote: `Concept: ${text}`, summary: event.text, method: event.source === "claude" ? "claude" : "wikipedia" });
       } else {
-        explain.replaceChildren(h("p", { class: "summary-error" }, event.error || "No Wikipedia article matched this term."));
+        const message = event.error || "No Wikipedia article matched this term.";
+        explain.replaceChildren(h("p", { class: "summary-error" }, message));
+        handoff.update({ error: message });
       }
     } else if (event.type === "papers") {
       list.replaceChildren(...(event.papers.length ? event.papers.map((p) => relatedRow(p, openBeside)) : [h("p", { class: "summary-error" }, "No related papers were found.")]));
       listNote.textContent = !event.papers.length ? ""
-        : event.source === "claude" ? "Suggested by Claude, then checked against arXiv and Crossref."
+        : event.source === "claude" ? `Suggested by ${aiName()}, then checked against arXiv and Crossref.`
         : "Top matches from a literature search, most cited first. No AI was used.";
+      handoff.update({ papers: event.papers, papersLine: !event.papers.length ? "No related papers were found." : listNote.textContent });
     } else if (event.type === "error") {
       list.replaceChildren(h("p", { class: "summary-error" }, event.error));
+      handoff.update({ error: event.error });
     }
     card.reflow();
   };
 
-  streamConcept({ concept: text, context, about, paperTitle, mode }, onEvent, card.abort.signal).catch((err) => {
-    if (card.abort.signal.aborted || !card.alive()) return;
-    explain.replaceChildren(h("p", { class: "summary-error" }, err.message));
-    list.replaceChildren();
-    card.reflow();
-  });
+  streamConcept({ concept: text, context, about, paperTitle, mode }, onEvent, card.abort.signal)
+    .then(() => handoff.finish())
+    .catch((err) => {
+      if (card.abort.signal.aborted) return;
+      explain.replaceChildren(h("p", { class: "summary-error" }, err.message));
+      list.replaceChildren();
+      card.reflow();
+      handoff.finish({ error: err.message });
+    });
 }
 
 const PLACE_KIND = { education: "school", company: "company", government: "government lab", facility: "research facility", nonprofit: "nonprofit", healthcare: "hospital" };
@@ -364,19 +469,23 @@ export function authorDetails(profile) {
   ];
 }
 
-function openAuthor(rect, { name, paperTitle, paper, paperDoi }) {
+function openAuthor(rect, { name, paperTitle, paper, paperDoi, anchor }) {
   const card = openSlotCard(rect, "Author");
   const title = h("h3", { class: "card-title" }, name);
   const body = h("div", {}, waitingLines());
   const note = h("div", { class: "card-note" });
   card.body.append(title, body, note);
+  const handoff = sidebarHandoff({ kind: "author", title: name, paper, anchor });
+  card.actions.append(handoff.button);
   card.reflow();
 
   lookupAuthor({ name, paperTitle, arxivId: paper?.arxivId || "", doi: paperDoi || "" })
     .then((profile) => {
-      if (!card.alive()) return;
+      if (!card.alive() && !handoff.sent) return;
       if (!profile.found) {
-        body.replaceChildren(h("p", { class: "summary-error" }, `No author record was found for “${name}”.`));
+        const message = `No author record was found for “${name}”.`;
+        body.replaceChildren(h("p", { class: "summary-error" }, message));
+        handoff.finish({ error: message });
         return;
       }
       title.textContent = profile.name;
@@ -407,6 +516,7 @@ function openAuthor(rect, { name, paperTitle, paper, paperDoi }) {
         }
       });
       paint();
+      handoff.finish({ title: profile.name, profile, sourceLine: note.textContent });
       card.actions.append(
         trackBtn,
         h("button", { class: "btn", onclick: () => {
@@ -417,9 +527,43 @@ function openAuthor(rect, { name, paperTitle, paper, paperDoi }) {
     })
     .catch((err) => {
       if (card.alive()) body.replaceChildren(h("p", { class: "summary-error" }, err.message));
+      if (!card.abort.signal.aborted) handoff.finish({ error: err.message });
     })
     .finally(card.reflow);
 }
+
+/** A chat about the highlighted text, in a floating card that can be sent to the sidebar. */
+function openChat(rect, { text, context, paperTitle, paper, anchor }) {
+  const card = openSlotCard(rect, `Chat with ${aiName()} about your selection`);
+  const chat = { kind: "chat", title: truncate(text, 70), quote: text, context: context || "", paperTitle, paper, anchor, messages: [] };
+  const scroller = card.el.querySelector(".card-scroll");
+  const view = chatView(chat, {
+    renderText: renderSummary,
+    onResize: () => {
+      card.reflow();
+      if (scroller) scroller.scrollTop = scroller.scrollHeight;
+    },
+  });
+  card.body.append(view.el);
+  let moved = false;
+  card.actions.append(h("button", {
+    class: "btn",
+    hidden: !sidebar,
+    title: "Move this chat to the notes sidebar, where it is kept and can be continued later. Works while an answer is still being written.",
+    onclick: () => {
+      moved = true;
+      sidebar.add(chat);
+      closeSummary({ keepRunning: true });
+    },
+  }, "Send to sidebar"));
+  // Closing the card without sending it anywhere ends the chat.
+  card.abort.signal.addEventListener("abort", () => !moved && stopChat(chat));
+  card.reflow();
+  view.focus();
+}
+
+/** Explain a passage or an equation: the same card as a summary, asked to unpack instead of shorten. */
+const openExplanation = (rect, sel) => openSummary(rect, { ...sel, task: "explain" });
 
 export const selection = {
   /**
@@ -431,28 +575,42 @@ export const selection = {
     hideSelectionButton();
     if (!sel) return;
     selRectFn = sel.rectFn;
-    const action = (label, title, run) => {
-      const button = h("button", { class: "sel-action", title }, icon("spark"), label);
-      button.addEventListener("click", () => {
+    // Each action has a one-letter shortcut, shown on its button, that works while the buttons are up.
+    const action = (label, title, run, key, kind) => {
+      // The shortcut letter leads the label, as a small keycap.
+      const button = h("button", { class: "sel-action", title: `${title} (press ${key.toUpperCase()})` }, h("kbd", { "aria-hidden": "true" }, key.toUpperCase()), label);
+      const fire = () => {
         const rect = sel.rectFn();
         hideSelectionButton();
-        run(rect, sel);
-      });
+        // A follow-up on a note, or "open new results in the sidebar", goes to the sidebar.
+        if (sidebar && (sel.parentNote || sidebar.capturesNew())) sidebar.run(kind, sel);
+        else run(rect, sel);
+      };
+      button.addEventListener("click", fire);
+      selKeys[key] = fire;
       return button;
     };
     const noAi = sel.mode === "extractive";
     const termActions = () => [
-      action("Define", noAi ? "Look this term up in Wiktionary (no AI)" : "Define this term as the paper uses it", openDefinition),
-      action("Explain + related papers", noAi ? "Wikipedia's explanation and a literature search for this term (no AI)" : "Explain this concept and list papers about it", openConcept),
+      action("Define", noAi ? "Look this term up in Wiktionary (no AI)" : "Define this term as the paper uses it", openDefinition, "d", "define"),
+      action("Explain + related papers", noAi ? "Wikipedia's explanation and a literature search for this term (no AI)" : "Explain this concept and list papers about it", openConcept, "e", "explain"),
+      ...(noAi ? [] : [chatAction()]),
     ];
-    const authorAction = () => action("Author", "Who this is: where they work, what they work on, and links (no AI)", openAuthor);
+    const explainAction = (title) => action("Explain", title, openExplanation, "e", "walkthrough");
+    const chatAction = () => action("Ask", `Ask ${aiName()} about the highlighted text, in a chat that keeps it as context`, openChat, "c", "chat");
+    const authorAction = () => action("Author", "Who this is: where they work, what they work on, and links (no AI)", openAuthor, "a", "author");
     // A name in the paper's author list is a person; elsewhere a name-like phrase could be either.
     const actions = sel.name
       ? (sel.inAuthors || sel.mode === "off" ? [authorAction()] : [authorAction(), ...termActions()])
       : sel.kind === "term" ? termActions()
-      : [noAi
-          ? action("Key sentences", "Pick out the key sentences of the highlighted text (no AI)", openSummary)
-          : action("Summarize", "Summarize the highlighted text with Claude", openSummary)];
+      // An equation: there is nothing to shorten, so the offer is to explain it.
+      : sel.kind === "math" ? [explainAction("Explain this equation: what each symbol stands for, what each term does, and why it is built this way"), chatAction()]
+      : noAi ? [action("Key sentences", "Pick out the key sentences of the highlighted text (no AI)", openSummary, "s", "summary")]
+      : [
+          action("Summarize", "Shorten it: the main point of the highlighted text in a few lines, plus any contributions it states", openSummary, "s", "summary"),
+          explainAction("Unpack it: what the highlighted text means, step by step, with its jargon, symbols and skipped steps spelled out (usually longer than the text)"),
+          chatAction(),
+        ];
     selButton = h("div", { class: "sel-actions" }, actions);
     // Keep the selection alive while a button is pressed.
     selButton.addEventListener("mousedown", (e) => e.preventDefault());
@@ -461,7 +619,26 @@ export const selection = {
   },
   reposition: placeSelectionButton,
   closeSummary,
+  /**
+   * A key was pressed while text is highlighted: D define, S summarize, A author, E explain, C chat.
+   * @returns {boolean} whether the key ran an action
+   */
+  press(key) {
+    const run = selButton && selKeys[key];
+    if (!run) return false;
+    run();
+    return true;
+  },
 };
+
+/** Run a highlight shortcut for a key event, unless it is a real shortcut or typing. */
+export function highlightShortcut(e) {
+  if (e.metaKey || e.ctrlKey || e.altKey || e.key.length !== 1) return false;
+  if (e.target?.closest?.("input, textarea, select, [contenteditable]")) return false;
+  if (!selection.press(e.key.toLowerCase())) return false;
+  e.preventDefault();
+  return true;
+}
 
 // ---------------------------------------------------------------- global dismissal
 
@@ -480,7 +657,7 @@ export function escapePressed() {
 document.addEventListener("pointerdown", (e) => {
   if (!e.target.closest?.(".card, .sel-actions")) pressedOutside();
 });
-document.addEventListener("keydown", (e) => e.key === "Escape" && escapePressed());
+document.addEventListener("keydown", (e) => (e.key === "Escape" ? escapePressed() : highlightShortcut(e)));
 window.addEventListener("resize", () => {
   current?.api.reflow();
   placeSelectionButton();

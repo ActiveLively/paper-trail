@@ -165,6 +165,8 @@ export class HtmlView {
     this.ready = new Promise((resolve) => {
       this.frame.addEventListener("load", () => {
         this.#attach();
+        // Highlights asked for before the page finished loading.
+        if (this.noteHighlights) this.setHighlights(this.noteHighlights);
         resolve();
       }, { once: true });
     });
@@ -216,14 +218,28 @@ export class HtmlView {
     doc.addEventListener("pointerdown", (e) => {
       if (!linkOf(e)) this.hooks.pressed(this);
     });
-    doc.addEventListener("keydown", (e) => e.key === "Escape" && this.hooks.escape());
+    doc.addEventListener("keydown", (e) => (e.key === "Escape" ? this.hooks.escape() : this.hooks.key(e)));
     this.win.addEventListener("scroll", () => this.hooks.scrolled(this), { passive: true });
+    // A file dragged over the paper would otherwise replace it. Pass it to the app instead.
+    const carriesFiles = (e) => [...(e.dataTransfer?.types || [])].includes("Files");
+    doc.addEventListener("dragover", (e) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      this.hooks.fileDrag(true);
+    });
+    doc.addEventListener("dragleave", (e) => carriesFiles(e) && !e.relatedTarget && this.hooks.fileDrag(false));
+    doc.addEventListener("drop", (e) => {
+      if (!carriesFiles(e)) return;
+      e.preventDefault();
+      this.hooks.fileDrag(false);
+      this.hooks.filesDropped([...e.dataTransfer.files]);
+    });
     // A trackpad pinch (and Ctrl/Cmd + scroll) arrives as a wheel event with a modifier.
     // Zoom this paper instead of letting the browser zoom the whole app.
     doc.addEventListener("wheel", (e) => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      this.hooks.zoomBy(this, Math.exp(-e.deltaY * 0.01));
+      this.hooks.zoomBy(this, Math.exp(-e.deltaY * 0.01), { x: e.clientX, y: e.clientY });
     }, { passive: false });
 
     const reportSelection = () => {
@@ -238,6 +254,8 @@ export class HtmlView {
         // For looking up a highlighted term: where it appears, and what the paper is about.
         context: squish(block?.textContent).slice(0, 500),
         about: squish(doc.querySelector(".ltx_abstract, #abstract, .abstract, [class*='abstract' i]")?.textContent).slice(0, 600),
+        // Where the selection is, so a note made from it can highlight the passage later.
+        anchor: { kind: "html", start: this.#locate(range.startContainer, range.startOffset), end: this.#locate(range.endContainer, range.endOffset) },
         // Selected inside the paper's list of authors, so a name here is certainly a person.
         inAuthors: Boolean((range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement)?.closest(".ltx_authors, .ltx_creator, .ltx_personname, .authors, .author, [class*='author' i]")),
         rectFn: () => {
@@ -340,6 +358,91 @@ export class HtmlView {
       jump: () => this.jumpTo(target),
       locator: target.id || null,
     };
+  }
+
+  // ------------------------------------------------------------ note highlights
+
+  /**
+   * A position in the text, as something that can be found again after a reload:
+   * the nearest enclosing element that has an id, and how many characters into its text.
+   */
+  #locate(node, offset) {
+    const el = node.nodeType === 1 ? node : node.parentElement;
+    const host = el?.closest("[id]") || this.doc.body;
+    const range = this.doc.createRange();
+    range.selectNodeContents(host);
+    range.setEnd(node, offset);
+    return { id: host === this.doc.body ? "" : host.id, at: range.toString().length };
+  }
+
+  #resolve(point) {
+    const host = point?.id ? this.doc.getElementById(point.id) : this.doc.body;
+    if (!host) return null;
+    const walker = this.doc.createTreeWalker(host, NodeFilter.SHOW_TEXT);
+    let left = point.at;
+    let last = null;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (left <= node.data.length) return { node, offset: left };
+      left -= node.data.length;
+      last = node;
+    }
+    return last ? { node: last, offset: last.data.length } : null;
+  }
+
+  /**
+   * Colour the passages that notes were made from.
+   * @param {{id: string, color: string, anchor: object}[]} list
+   */
+  setHighlights(list) {
+    this.noteHighlights = list;
+    const win = this.win;
+    const doc = this.doc;
+    if (!doc?.body || !win?.CSS?.highlights) return;
+    for (const name of [...win.CSS.highlights.keys()]) if (name.startsWith("pt-note-")) win.CSS.highlights.delete(name);
+    this.noteRanges = new Map();
+    let css = "";
+    const painted = new Map(); // one coat of colour per passage, however many notes it has
+    list.forEach((item, i) => {
+      const where = JSON.stringify(item.anchor);
+      if (painted.has(where)) return this.noteRanges.set(item.id, painted.get(where));
+      const start = this.#resolve(item.anchor.start);
+      const end = this.#resolve(item.anchor.end);
+      if (!start || !end) return;
+      const range = doc.createRange();
+      try {
+        range.setStart(start.node, start.offset);
+        range.setEnd(end.node, end.offset);
+      } catch {
+        return;
+      }
+      if (range.collapsed) return;
+      // The browser paints these without changing the page, so the paper's own markup is untouched.
+      win.CSS.highlights.set(`pt-note-${i}`, new win.Highlight(range));
+      css += `::highlight(pt-note-${i}) { background-color: ${item.color}; }\n`;
+      this.noteRanges.set(item.id, range);
+      painted.set(where, range);
+    });
+    let style = doc.getElementById("pt-note-highlights");
+    if (!style) {
+      style = doc.createElement("style");
+      style.id = "pt-note-highlights";
+      doc.head.append(style);
+    }
+    style.textContent = `${css}::highlight(pt-note-focus) { background-color: rgb(255 196 0 / 0.38); text-decoration: underline 2px #b7791f; }`;
+  }
+
+  /** Scroll to a note's passage and flash it. @returns {boolean} whether the passage was found */
+  revealHighlight(id) {
+    const range = this.noteRanges?.get(id);
+    if (!range) return false;
+    const rect = range.getBoundingClientRect();
+    this.win.scrollBy(0, rect.top - this.win.innerHeight * 0.3);
+    const focus = new this.win.Highlight(range);
+    focus.priority = 10;
+    this.win.CSS.highlights.set("pt-note-focus", focus);
+    clearTimeout(this.focusTimer);
+    this.focusTimer = setTimeout(() => this.win?.CSS.highlights.delete("pt-note-focus"), 1800);
+    return true;
   }
 
   // ------------------------------------------------------------ citation map
@@ -450,13 +553,24 @@ export class HtmlView {
    * Magnify or shrink the paper inside this view only, the way zooming a page
    * does: the layout is frozen at its 100% width, so every line breaks where it
    * did before. Zoomed in, the page becomes wider than the pane and scrolls sideways.
+   *
+   * @param {number} z
+   * @param {{x: number, y: number}} [anchor] the point (in this view) to zoom around:
+   *   whatever is under it stays under it. Defaults to the middle of the view.
    */
-  setZoom(z) {
+  setZoom(z, anchor) {
     const doc = this.doc;
     if (!doc?.body) return;
     const root = doc.documentElement;
     const body = doc.body;
-    const place = this.win.scrollY / Math.max(1, root.scrollHeight);
+    const at = anchor || { x: this.win.innerWidth / 2, y: this.win.innerHeight / 2 };
+
+    // Note what is under the anchor, and where within it, before anything moves.
+    const target = doc.elementFromPoint(at.x, at.y) || body;
+    const before = target.getBoundingClientRect();
+    const fx = before.width ? (at.x - before.left) / before.width : 0;
+    const fy = before.height ? (at.y - before.top) / before.height : 0;
+
     if (!root.style.zoom) this.widthAtFull = body.getBoundingClientRect().width;
     root.style.zoom = z === 1 ? "" : String(z);
     if (z !== 1 && this.widthAtFull) {
@@ -466,7 +580,10 @@ export class HtmlView {
       body.style.removeProperty("width");
       body.style.removeProperty("max-width");
     }
-    this.win.scrollTo(this.win.scrollX, place * root.scrollHeight);
+
+    // Scroll so the same spot of the same element is back under the anchor.
+    const after = target.getBoundingClientRect();
+    this.win.scrollBy(after.left + fx * after.width - at.x, after.top + fy * after.height - at.y);
   }
 
   /** Scroll to a locator taken from a link in this document (an element id). */

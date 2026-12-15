@@ -49,6 +49,15 @@ export const getPaper = (url, format) =>
 /** Papers matching a name. `deep` searches more sources; use it when the reader submits. */
 export const searchPapers = (query, deep = false) => fetch(`/api/search?q=${encodeURIComponent(query)}${deep ? "&deep=1" : ""}`).then(json);
 
+/** Hand a PDF from this computer to the app. Resolves to {url, name}; `url` opens it. */
+export function uploadPdf(file) {
+  return fetch("/api/upload", {
+    method: "POST",
+    headers: { "Content-Type": "application/pdf", "X-Filename": encodeURIComponent(file.name) },
+    body: file,
+  }).then(json);
+}
+
 const refs = new Map();
 /** Citation text and/or links -> paper metadata. */
 export function lookupRef({ citation = "", titleGuess = "", urls = [] }) {
@@ -71,12 +80,31 @@ export function lookupBrief(ref, context = "") {
   return memo(briefs, JSON.stringify(payload), () => post("/api/brief", { ...payload, context }).then(json));
 }
 
-/** Key sentences of `text`, picked without AI: {sentences, total, method}. */
-export const extractSummary = ({ text }, signal) => post("/api/extract", { text }, signal).then(json);
+/**
+ * Key sentences of `text`, picked without AI: {sentences, total, method, contributions, text, sourceLine}.
+ * `text` is the result laid out for display: the key sentences, then any sentences that state
+ * the paper's contributions, all word for word.
+ */
+export async function extractSummary({ text }, signal) {
+  const result = await post("/api/extract", { text }, signal).then(json);
+  const bullets = (list) => list.map((s) => `- ${s}`).join("\n");
+  const contributions = result.contributions || [];
+  return {
+    ...result,
+    text: bullets(result.sentences) + (contributions.length ? `\n\n**Contributions, as the passage states them**\n${bullets(contributions)}` : ""),
+    sourceLine: result.method === "none"
+      ? "Your selection is too short to rank, so this is all of it. No AI was used."
+      : `${result.sentences.length} of ${result.total} sentences, chosen by LexRank${contributions.length ? `, plus ${contributions.length} that state contributions` : ""}. Quoted word for word; no AI was used.`,
+  };
+}
 
 /** Stream a summary of `text`; onText receives the full text so far. */
-export async function streamSummary({ text, paperTitle }, onText, signal) {
-  const res = await post("/api/summarize", { text, paperTitle }, signal);
+/**
+ * Stream Claude's summary of a passage, or with `task: "explain"` its explanation of it.
+ * `context` is the text around the selection (used for explanations).
+ */
+/** Read a streamed plain-text reply, calling `onText` with everything so far. */
+async function readTextStream(res, onText) {
   if (!res.ok) await json(res);
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
@@ -94,6 +122,18 @@ export async function streamSummary({ text, paperTitle }, onText, signal) {
     throw err;
   }
   return all;
+}
+
+export async function streamSummary({ text, paperTitle, task, context }, onText, signal) {
+  return readTextStream(await post("/api/summarize", { text, paperTitle, task, context }, signal), onText);
+}
+
+/**
+ * Ask about a highlighted passage. `messages` is the whole chat so far, ending with
+ * the new question: [{role: "user" | "assistant", text}].
+ */
+export async function streamChat({ passage, context, paperTitle, messages }, onText, signal) {
+  return readTextStream(await post("/api/chat", { passage, context, paperTitle, messages }, signal), onText);
 }
 
 /** Define a highlighted term: {text, source, title?, url?}. */
@@ -142,6 +182,25 @@ export const authorPapers = (id, sort = "recent") => fetch(`/api/author/papers?i
 
 /** Add an author to the track list; resolves to the updated history. */
 export const trackAuthor = (profile) => post("/api/history", { type: "author", profile }).then(json);
+
+// ---------------------------------------------------------------- projects
+
+/**
+ * Change the projects: {action: "create" | "rename" | "delete" | "add" | "remove", ...}.
+ * Resolves to the updated history (which includes `projects`).
+ */
+export const projectAction = (body) => post("/api/projects", body).then(json);
+
+/** The notes sidebar's saved tree. */
+export const getNotes = () => fetch("/api/notes").then(json);
+/** One change to the notes: {action: "add" | "update" | "remove" | "collapse" | "collapseAll" | "clear", ...}. */
+export const noteAction = (body) => post("/api/notes", body).then(json);
+
+/** Your papers and how they relate: {nodes, edges, projects}. */
+export const getGraph = () => fetch("/api/graph").then(json);
+
+/** Change settings, e.g. {maxPapers: 250}. Resolves to the updated history. */
+export const saveSettings = (settings) => post("/api/settings", settings).then(json);
 
 // ---------------------------------------------------------------- history
 

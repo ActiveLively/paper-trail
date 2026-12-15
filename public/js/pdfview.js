@@ -241,6 +241,8 @@ export class PdfView {
       this.resolveReady();
     });
     this.eventBus.on("pagechanging", (e) => showPage(e.pageNumber));
+    // Pages draw their text as you reach them; colour note passages on each as it appears.
+    this.eventBus.on("textlayerrendered", () => this.#applyHighlights());
     this.viewer.setDocument(this.pdf);
     this.linkService.setDocument(this.pdf, null);
 
@@ -251,7 +253,11 @@ export class PdfView {
       if (Math.abs(this.scroller.clientWidth - width) < 4) return;
       width = this.scroller.clientWidth;
       clearTimeout(timer);
-      timer = setTimeout(() => this.#applyScale(), 120);
+      timer = setTimeout(() => {
+        // The pane changed width: work out "fits the width" afresh.
+        this.baseScale = 0;
+        this.#applyScale();
+      }, 120);
     });
     observer.observe(this.scroller);
     this.cleanup.push(() => observer.disconnect());
@@ -293,7 +299,7 @@ export class PdfView {
     root.addEventListener("wheel", (e) => {
       if (!e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
-      this.hooks.zoomBy(this, Math.exp(-e.deltaY * 0.01));
+      this.hooks.zoomBy(this, Math.exp(-e.deltaY * 0.01), { x: e.clientX, y: e.clientY });
     }, { passive: false });
 
     const reportSelection = () => {
@@ -305,6 +311,8 @@ export class PdfView {
       if (text.length < 2) return this.hooks.selection(this, null);
       this.hooks.selection(this, {
         text,
+        // Where the selection is, so a note made from it can highlight the passage later.
+        anchor: this.#anchorOf(sel.getRangeAt(0)),
         rectFn: () => {
           const rects = sel.rangeCount ? sel.getRangeAt(0).getClientRects() : [];
           return rects[rects.length - 1] || null;
@@ -370,16 +378,154 @@ export class PdfView {
   get scrollTop() { return this.scroller.scrollTop; }
   set scrollTop(y) { this.scroller.scrollTop = y; }
 
-  /** Pages are sized relative to "fits the pane's width". */
-  #applyScale() {
-    if (!this.viewer) return;
-    this.viewer.currentScaleValue = "page-width";
-    if (this.zoom !== 1) this.viewer.currentScale = this.viewer.currentScale * this.zoom;
+  // ------------------------------------------------------------ note highlights
+
+  #textLayer(pageNumber) {
+    return this.viewerEl.querySelector(`.page[data-page-number="${pageNumber}"] .textLayer`);
   }
 
-  setZoom(z) {
+  /** A selection as page numbers and character offsets into each page's text. */
+  #anchorOf(range) {
+    const point = (node, offset) => {
+      const layer = (node.nodeType === 1 ? node : node.parentElement)?.closest(".textLayer");
+      if (!layer) return null;
+      const before = document.createRange();
+      before.selectNodeContents(layer);
+      before.setEnd(node, offset);
+      return { page: Number(layer.closest(".page").dataset.pageNumber), at: before.toString().length };
+    };
+    const start = point(range.startContainer, range.startOffset);
+    const end = point(range.endContainer, range.endOffset);
+    return start && end ? { kind: "pdf", page: start.page, start: start.at, endPage: end.page, end: end.at } : null;
+  }
+
+  #resolve(pageNumber, at) {
+    const layer = this.#textLayer(pageNumber);
+    if (!layer) return null;
+    const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT);
+    let left = at;
+    let last = null;
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (left <= node.data.length) return { node, offset: left };
+      left -= node.data.length;
+      last = node;
+    }
+    // A page whose text has not been drawn yet has no text nodes.
+    return last ? { node: last, offset: last.data.length } : null;
+  }
+
+  /**
+   * Colour the passages that notes were made from.
+   * @param {{id: string, color: string, anchor: object}[]} list
+   */
+  setHighlights(list) {
+    this.noteHighlights = list;
+    this.#applyHighlights();
+  }
+
+  #applyHighlights() {
+    if (!globalThis.CSS?.highlights) return;
+    this.highlightKey ??= `pt-pdf${Math.random().toString(36).slice(2, 8)}`;
+    for (const name of [...CSS.highlights.keys()]) if (name.startsWith(`${this.highlightKey}-`)) CSS.highlights.delete(name);
+    this.noteRanges = new Map();
+    let css = "";
+    const painted = new Map(); // one coat of colour per passage, however many notes it has
+    (this.noteHighlights || []).forEach((item, i) => {
+      const a = item.anchor;
+      const where = JSON.stringify(a);
+      if (painted.has(where)) return this.noteRanges.set(item.id, painted.get(where));
+      const start = this.#resolve(a.page, a.start);
+      const end = this.#resolve(a.endPage || a.page, a.end);
+      if (!start || !end) return; // that page's text isn't drawn yet; it will be when you scroll there
+      const range = document.createRange();
+      try {
+        range.setStart(start.node, start.offset);
+        range.setEnd(end.node, end.offset);
+      } catch {
+        return;
+      }
+      if (range.collapsed) return;
+      CSS.highlights.set(`${this.highlightKey}-${i}`, new Highlight(range));
+      css += `::highlight(${this.highlightKey}-${i}) { background-color: ${item.color}; }\n`;
+      this.noteRanges.set(item.id, range);
+      painted.set(where, range);
+    });
+    if (!this.highlightStyle) {
+      this.highlightStyle = document.createElement("style");
+      document.head.append(this.highlightStyle);
+      this.cleanup.push(() => {
+        this.highlightStyle.remove();
+        for (const name of [...CSS.highlights.keys()]) if (name.startsWith(`${this.highlightKey}-`)) CSS.highlights.delete(name);
+      });
+    }
+    this.highlightStyle.textContent = `${css}::highlight(${this.highlightKey}-focus) { background-color: rgb(255 196 0 / 0.38); }`;
+  }
+
+  /** Scroll to a note's passage and flash it. @returns {Promise<boolean>} whether the passage was found */
+  async revealHighlight(id) {
+    const item = (this.noteHighlights || []).find((h) => h.id === id);
+    if (!item) return false;
+    // Pages far from view are cleared to save memory, which leaves a passage's position
+    // pointing at text that is no longer on screen. Only a position with visible text counts.
+    const live = () => {
+      const r = this.noteRanges?.get(id);
+      return r && r.startContainer.isConnected && r.getClientRects().length ? r : null;
+    };
+    if (!live()) {
+      // Go to its page and wait for the text to be drawn.
+      this.viewer?.scrollPageIntoView({ pageNumber: item.anchor.page });
+      for (let tries = 0; tries < 40 && !live(); tries++) {
+        await new Promise((r) => setTimeout(r, 100));
+        this.#applyHighlights();
+      }
+    }
+    const range = live();
+    if (!range) return false;
+    const rect = range.getBoundingClientRect();
+    const box = this.scroller.getBoundingClientRect();
+    this.scroller.scrollTop += rect.top - box.top - box.height * 0.3;
+    const focus = new Highlight(range);
+    focus.priority = 10;
+    CSS.highlights.set(`${this.highlightKey}-focus`, focus);
+    clearTimeout(this.focusTimer);
+    this.focusTimer = setTimeout(() => CSS.highlights.delete(`${this.highlightKey}-focus`), 1800);
+    return true;
+  }
+
+  /**
+   * Pages are sized relative to "fits the pane's width" (100%).
+   * @param {{x: number, y: number}} [anchor] window point to zoom around; the middle of the view by default
+   */
+  #applyScale(anchor) {
+    if (!this.viewer) return;
+
+    const box = this.scroller.getBoundingClientRect();
+    const at = anchor || { x: box.left + box.width / 2, y: box.top + box.height / 2 };
+    // Note which page is under the anchor, and where on it, before anything resizes.
+    // (This comes first so that re-fitting after the pane changes width keeps your place too.)
+    const page = document.elementFromPoint(at.x, at.y)?.closest?.(".page") || this.viewerEl.querySelector(".page");
+    const before = page?.getBoundingClientRect();
+    const fx = before?.width ? (at.x - before.left) / before.width : 0;
+    const fy = before?.height ? (at.y - before.top) / before.height : 0;
+
+    if (!this.baseScale) {
+      this.viewer.currentScaleValue = "page-width";
+      this.baseScale = this.viewer.currentScale;
+    }
+    const wanted = this.baseScale * this.zoom;
+    if (Math.abs(this.viewer.currentScale - wanted) > 1e-4) this.viewer.currentScale = wanted;
+
+    // Scroll so the same spot on the same page is back under the anchor.
+    if (page && before) {
+      const after = page.getBoundingClientRect();
+      this.scroller.scrollLeft += after.left + fx * after.width - at.x;
+      this.scroller.scrollTop += after.top + fy * after.height - at.y;
+    }
+  }
+
+  setZoom(z, anchor) {
     this.zoom = z;
-    this.#applyScale();
+    this.#applyScale(anchor);
   }
 
   /** Scroll to a destination taken from a link in this document. */
