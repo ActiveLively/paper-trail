@@ -809,6 +809,14 @@ code.tex, .summary-text code, .card-summary code { font: 0.92em var(--mono); pad
 .author-facts dt { color: var(--faint); font-size: 11px; font-weight: 650; letter-spacing: 0.05em; text-transform: uppercase; padding-top: 2px; white-space: nowrap; }
 .author-facts dd { margin: 0; min-width: 0; }
 .author-topics { display: flex; flex-wrap: wrap; gap: 4px; }
+.author-aside { color: var(--faint); font-size: 12px; }
+.author-buttons { display: contents; }
+.author-others { display: grid; gap: 4px; margin-top: 8px; }
+.author-others:empty { display: none; }
+.author-others-title { color: var(--faint); font-size: 11px; font-weight: 650; letter-spacing: 0.05em; text-transform: uppercase; }
+.author-other { display: grid; gap: 1px; padding: 5px 8px; border: 1px solid var(--line); border-radius: 6px; background: none; color: inherit; font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; }
+.author-other:hover { border-color: var(--line-strong); background: var(--hover, rgba(127, 127, 127, 0.08)); }
+.author-other span { color: var(--faint); font-size: 12px; }
 .topic { padding: 1px 7px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--line); font-size: 12px; }
 .author-links { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 9px; }
 .author-links .btn { height: 26px; font-size: 12px; }
@@ -1150,3 +1158,67 @@ button.notes-paper:hover { color: var(--accent); }
 .settings-provider .seg button { all: unset; padding: 4px 10px; font-size: 12.5px; cursor: pointer; color: var(--muted); }
 .settings-provider .seg button[aria-checked="true"] { background: var(--accent); color: #fff; }
 .settings-provider .seg button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+/* ---------------------------------------------------------------- highlighter */
+.sel-pens {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--text);
+  box-shadow: var(--shadow);
+}
+.sel-pen {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  background: var(--pen);
+  cursor: pointer;
+}
+.sel-pen:hover { transform: scale(1.18); }
+.sel-pen.current { border-color: var(--surface); box-shadow: 0 0 0 1.5px var(--pen); }
+.note-kind.kind-highlight { background: #fff3bf; color: #7a5b00; }
+@media (prefers-color-scheme: dark) {
+  .note-kind.kind-highlight { background: #453a0f; color: #f2d977; }
+}
+/* In a note, the marked text wears its pen colour. */
+.summary-quote.note-mark { display: block; overflow: visible; margin-bottom: 4px; padding: 4px 6px; border-radius: 4px; background: var(--pen); color: var(--text); font-size: 12.5px; }
+/* The pens inside a note sit on the note's own background. */
+.note-body .sel-pens { height: 24px; margin: 6px 0 2px; padding: 0 2px; background: none; box-shadow: none; }
+.note-body .sel-pen.current { border-color: var(--surface); box-shadow: 0 0 0 1.5px var(--text); }
+.note-comment {
+  display: block;
+  width: 100%;
+  min-height: 28px;
+  margin-top: 4px;
+  padding: 5px 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  line-height: 1.4;
+  resize: none;
+  overflow: hidden;
+}
+.note-comment:focus { outline: none; border-color: var(--accent); }
+.note-comment::placeholder { color: var(--faint); }
+
+/* An explained equation, typeset, where the highlighted text is usually quoted. */
+.summary-quote.equation {
+  display: block;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: center;
+}
+.summary-quote.equation .katex-display { margin: 0.25em 0; }

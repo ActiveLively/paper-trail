@@ -38,3 +38,19 @@ export function renderRich(text) {
 
 /** Does this text contain math that renderRich would typeset? */
 export const hasMath = (text) => new RegExp(MATH.source).test(String(text ?? ""));
+
+/**
+ * An explanation of an equation opens with the equation itself, as display math
+ * ("$$ ... $$" on its own line, one line per equation). Split that off, so it can
+ * be shown typeset in place of the text that was highlighted.
+ * @param {boolean} partial  the text is still arriving: an equation that has opened
+ *   but not closed yet is held back instead of being shown as raw source
+ */
+export function splitLeadEquation(text, { partial = false } = {}) {
+  text = String(text ?? "");
+  const unfinished = (s) => /^\s*\$(\$[^$]*\$?)?$/.test(s);
+  const lead = text.match(/^\s*((?:\$\$[^$]+?\$\$\s*)+)/);
+  if (!lead) return { equation: "", rest: partial && unfinished(text) ? "" : text };
+  const rest = text.slice(lead[0].length);
+  return { equation: lead[1].trim(), rest: partial && unfinished(rest) ? "" : rest };
+}

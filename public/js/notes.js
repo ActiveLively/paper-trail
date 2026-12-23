@@ -12,17 +12,17 @@
 //
 // Threads collapse, and a collapsed note says how many follow-ups it holds.
 
-import { h, truncate, drag, clamp, noteColor, aiName } from "./util.js";
+import { h, truncate, drag, clamp, aiName, penOf, passageColor } from "./util.js";
 import { chatView, watchChat, chatBusy } from "./chat.js";
 import {
   defineTerm, streamConcept, streamSummary, extractSummary, lookupAuthor,
   recordHistory, trackAuthor, getNotes, noteAction,
 } from "./api.js";
-import { renderSummary, authorDetails, relatedRow, sourceFields, selection, classifySelection, connectSidebar } from "./cards.js";
-import { renderRich } from "./math.js";
+import { renderSummary, authorDetails, authorSourceLine, relatedRow, sourceFields, selection, classifySelection, connectSidebar, penDots, needsLatex } from "./cards.js";
+import { renderRich, splitLeadEquation } from "./math.js";
 
 // "explain" is a concept with related papers; "walkthrough" is a passage or equation explained.
-const KIND_LABEL = { define: "Define", explain: "Explain", walkthrough: "Explain", summary: "Summary", author: "Author", chat: "Chat" };
+const KIND_LABEL = { define: "Define", explain: "Explain", walkthrough: "Explain", summary: "Summary", author: "Author", chat: "Chat", highlight: "Highlight" };
 const ALL_KEY = "papertrail.notes.all";
 
 function timeAgo(at) {
@@ -93,20 +93,49 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
    * Tell the server about one change. Each change is sent on its own (rather than
    * the whole tree), so another open window's notes are never overwritten.
    */
-  const send = (body) => noteAction(body).catch((err) => console.warn("A change to your notes was not saved:", err.message));
+  // Changes go out one after another, so they arrive in order and a re-read can wait for them.
+  let sending = Promise.resolve();
+  const send = (body) => (sending = sending.then(() => noteAction(body)).catch((err) => console.warn("A change to your notes was not saved:", err.message)));
   /** Save a finished note for the first time: under its parent if it is a follow-up. */
   const saveNew = (note) => send({ action: "add", parentId: find(note.id)?.parent?.id || null, note: { ...note, status: undefined, children: [] } });
 
   // ------------------------------------------------------------ rendering
 
+  /** A highlight: the marked text in its pen colour, the pens to change it, and a comment. */
+  function highlightBody(note) {
+    const comment = h("textarea", { class: "note-comment", rows: "1", placeholder: "Add a comment…", "aria-label": "Comment on this highlight" });
+    comment.value = note.text || "";
+    const fit = () => {
+      comment.style.height = "auto";
+      comment.style.height = `${comment.scrollHeight + 2}px`;
+    };
+    comment.addEventListener("input", fit);
+    comment.addEventListener("change", () => {
+      note.text = comment.value.trim();
+      send({ action: "update", note: { ...note, status: undefined, children: [] } });
+    });
+    requestAnimationFrame(fit);
+    return [
+      h("div", { class: "summary-quote note-mark", style: `--pen: ${penOf(note.color).mark}`, html: renderRich(truncate(note.quote, 600)) }),
+      penDots((penId) => recolor(note, penId), { current: penOf(note.color).id, verb: "Change to" }),
+      comment,
+    ];
+  }
+
   function noteBody(note) {
+    if (note.kind === "highlight") return highlightBody(note);
     if (note.kind === "chat") return [chatView(note, { renderText: renderSummary }).el];
     if (note.status === "loading" && !note.text && !note.profile) {
       return [h("div", { class: "skeleton" }, h("i"), h("i"), h("i"))];
     }
     const parts = [];
-    if (note.quote) parts.push(h("div", { class: "summary-quote", html: renderRich(truncate(note.quote, 200)) }));
-    if (note.text) parts.push(h("div", { class: "summary-text note-text", html: renderSummary(note.text, note.status === "loading") }));
+    // An explained equation opens with the equation in LaTeX: show that, typeset, in place of the text as it was highlighted.
+    const loading = note.status === "loading";
+    const { equation, rest } = note.kind === "walkthrough" ? splitLeadEquation(note.text, { partial: loading }) : { equation: "", rest: note.text || "" };
+    if (equation) parts.push(h("div", { class: "summary-quote equation", title: `As highlighted: ${truncate(note.quote, 300)}`, html: renderRich(equation) }));
+    else if (note.quote) parts.push(h("div", { class: "summary-quote", html: renderRich(truncate(note.quote, 200)) }));
+    if (rest.trim()) parts.push(h("div", { class: "summary-text note-text", html: renderSummary(rest, loading) }));
+    else if (loading) parts.push(h("div", { class: "skeleton" }, h("i"), h("i"), h("i")));
     if (note.profile) parts.push(...authorDetails(note.profile).flat().filter(Boolean));
     if (note.error) parts.push(h("p", { class: "summary-error" }, note.error));
     if (note.sourceLine || note.sourceLabel) {
@@ -144,7 +173,7 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
       h("button", { class: "note-x", title: "Copy this note's text", "aria-label": "Copy this note's text", onclick: (e) => {
         e.stopPropagation();
         const said = (note.messages || []).map((m) => `${m.role === "user" ? "Q" : "A"}: ${m.text}`);
-        navigator.clipboard.writeText([note.kind === "chat" ? note.quote : note.title, note.text, ...said].filter(Boolean).join("\n\n"));
+        navigator.clipboard.writeText([note.kind === "chat" || note.kind === "highlight" ? note.quote : note.title, note.text, ...said].filter(Boolean).join("\n\n"));
         e.currentTarget.textContent = "✓";
       } }, "⧉"),
       h("button", { class: "note-x", title: followUps ? `Remove this note and its ${followUps} follow-up${followUps === 1 ? "" : "s"}` : "Remove this note", "aria-label": "Remove this note", onclick: (e) => {
@@ -173,7 +202,7 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
       class: `note ${note.collapsed ? "collapsed" : ""} ${note.anchor ? "anchored" : ""}`,
       "data-id": note.id,
       // A note's colour matches its highlight in the paper; follow-ups inherit it.
-      style: note.anchor ? `--note-color: ${noteColor(note.tone, "solid")}` : null,
+      style: note.anchor ? `--note-color: ${passageColor(note, "solid")}` : null,
       title: note.anchor ? "Click to show where this came from in the paper" : null,
     },
       head,
@@ -209,7 +238,7 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
         tree.length
           ? ["No notes on this paper yet. ", h("button", { class: "link-btn", onclick: () => showAll.click() }, `Show the ${elsewhere} on other papers`), "."]
           : ["Nothing kept yet. "],
-        " Highlight text in a paper, then choose ", h("b", {}, "Send to sidebar"), " on the card (even while it is still loading), or tick ", h("b", {}, "Open new results here"), " above. Highlight anything in a note to dig further; follow-ups are filed under the note they came from."));
+        " Select text in a paper and press ", h("b", {}, "H"), " to highlight it, or choose ", h("b", {}, "Send to sidebar"), " on the card (even while it is still loading), or tick ", h("b", {}, "Open new results here"), " above. Highlight anything in a note to dig further; follow-ups are filed under the note they came from."));
       return;
     }
     // Group top-level notes by the paper they came from, most recently used paper first.
@@ -250,6 +279,11 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
     walk(tree, (n) => (busy ||= n.status === "loading" || (n.kind === "chat" && chatBusy(n))));
     if (busy) return;
     try {
+      // A change still on its way (a note or highlight made a moment ago) must be saved before the
+      // notes are read back, or the copy that comes back would be missing it. The pause lets a save
+      // that is started right after this call join the queue first.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await sending;
       const { notes } = await getNotes();
       tree = Array.isArray(notes) ? notes : [];
       walk(tree, trackChat);
@@ -262,7 +296,8 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
     root.hidden = false;
     button.setAttribute("aria-pressed", "true");
     localStorage.setItem(OPEN_KEY, "1");
-    if (wasHidden) reload();
+    // Resolves once the notes on screen are the ones that will stay (opening the strip reads them again).
+    return wasHidden ? reload() : Promise.resolve();
   }
   function hide() {
     root.hidden = true;
@@ -277,10 +312,11 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
       up.collapsed = false;
       up = find(up.id)?.parent;
     }
-    show();
+    const settled = show();
     render();
     elements.get(note.id)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     elements.get(note.id)?.classList.add("fresh");
+    return settled;
   }
 
   /** File a note: under `parentId` when it is a follow-up, otherwise at the top. */
@@ -346,6 +382,62 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
     };
   }
 
+  // ------------------------------------------------------------ highlights
+
+  /** Mark the selected text in a pen colour. It is kept as a note, without opening the sidebar. */
+  function highlight(sel, penId) {
+    if (!sel?.anchor) return null;
+    const note = {
+      id: uid(), kind: "highlight", children: [], at: Date.now(), collapsed: false,
+      title: truncate(sel.text, 70), quote: sel.text, text: "", color: penOf(penId).id,
+      paper: paperOf(sel.paper), anchor: sel.anchor,
+      tone: 1 + Math.max(0, ...tree.map((n) => Number(n.tone) || 0)),
+    };
+    tree.unshift(note);
+    render();
+    if (!root.hidden) {
+      elements.get(note.id)?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      elements.get(note.id)?.classList.add("fresh");
+    }
+    saveNew(note);
+    return note;
+  }
+
+  function recolor(note, penId) {
+    note.color = penOf(penId).id;
+    localStorage.setItem("papertrail.pen", note.color);
+    render();
+    send({ action: "update", note: { ...note, status: undefined, children: [] } });
+  }
+
+  /**
+   * A tinted passage in the paper was clicked. A highlight gets a small menu right
+   * there (change colour, comment, remove); any other note is shown in the sidebar.
+   */
+  function passageClicked(id, rectFn) {
+    const note = find(id)?.note;
+    if (!note) return;
+    if (note.kind !== "highlight") return reveal(note);
+    selection.menu(rectFn, [
+      penDots((penId) => {
+        selection.closeMenu();
+        recolor(note, penId);
+      }, { current: penOf(note.color).id, verb: "Change to" }),
+      h("button", { class: "sel-action", title: "Write a comment on this highlight, in the notes sidebar", onclick: () => {
+        selection.closeMenu();
+        reveal(note).then(() => {
+          const el = elements.get(note.id);
+          el?.scrollIntoView({ block: "nearest" });
+          el?.querySelector(".note-comment")?.focus();
+        });
+      } }, note.text ? "Edit comment" : "Comment"),
+      h("button", { class: "sel-action", title: "Remove this highlight", onclick: () => {
+        selection.closeMenu();
+        remove(note.id);
+      } }, "Remove"),
+    ]);
+  }
+
   function remove(id) {
     const found = find(id);
     if (!found) return;
@@ -364,7 +456,7 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
   function startChat(sel) {
     const note = attach({
       id: uid(), kind: "chat", children: [], at: Date.now(), collapsed: false,
-      title: truncate(sel.text, 70), quote: sel.text, context: sel.context || "", messages: [],
+      title: truncate(sel.text, 70), quote: sel.text, context: sel.around || sel.context || "", messages: [],
       paper: paperOf(sel.paper), anchor: sel.anchor || null,
     }, sel.parentNote);
     saveNew(note);
@@ -421,7 +513,7 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
           note.sourceLine = result.sourceLine;
         } else {
           let lastPaint = 0;
-          const passage = { text: sel.text, paperTitle: sel.paperTitle || "", task: kind === "walkthrough" ? "explain" : "summarize", context: sel.context || "" };
+          const passage = { text: sel.text, paperTitle: sel.paperTitle || "", task: kind === "walkthrough" ? "explain" : "summarize", context: (kind === "walkthrough" && sel.around) || sel.context || "", equation: kind === "walkthrough" && needsLatex(sel) };
           note.text = await streamSummary(passage, (soFar) => {
             note.text = soFar.replace(/\n\n\[error\][\s\S]*$/, "");
             // Streaming arrives in many small pieces; redraw a few times a second.
@@ -437,7 +529,7 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
         if (profile.found) {
           note.title = profile.name;
           note.profile = profile;
-          note.sourceLine = profile.byNameOnly ? "Matched by name only; this may be a different person. From OpenAlex." : "Matched to this paper's author list. From OpenAlex.";
+          note.sourceLine = authorSourceLine(profile);
         } else {
           note.error = `No author record was found for “${term}”.`;
         }
@@ -538,7 +630,7 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
     drag(e, { axis: "x", onMove: (dx) => setWidth(start - dx), onEnd: () => localStorage.setItem(WIDTH_KEY, String(Math.round(root.getBoundingClientRect().width))) });
   });
 
-  connectSidebar({ add, adopt, run, capturesNew: () => capture.checked });
+  connectSidebar({ add, adopt, run, highlight, capturesNew: () => capture.checked });
 
   getNotes()
     .then(({ notes }) => {
@@ -550,7 +642,7 @@ export function initNotes({ getMode, openPaper, onChange = () => {}, onReveal = 
     .catch(() => render());
 
   return {
-    add, run, show, hide,
+    add, run, show, hide, highlight, passageClicked,
     roots: () => tree,
     /** The paper in front changed: show its notes. */
     rescope: () => render(),

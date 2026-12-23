@@ -124,8 +124,8 @@ async function readTextStream(res, onText) {
   return all;
 }
 
-export async function streamSummary({ text, paperTitle, task, context }, onText, signal) {
-  return readTextStream(await post("/api/summarize", { text, paperTitle, task, context }, signal), onText);
+export async function streamSummary({ text, paperTitle, task, context, equation }, onText, signal) {
+  return readTextStream(await post("/api/summarize", { text, paperTitle, task, context, equation }, signal), onText);
 }
 
 /**

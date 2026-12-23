@@ -4,7 +4,7 @@
 // sections. Each one points at a "destination" (a page and a position); to
 // describe a link we read the text that sits at its destination.
 
-import { h, squish, truncate } from "./util.js";
+import { h, squish, truncate, clipStart, clipEnd, composeAround } from "./util.js";
 import { guessTitle, stripLabel } from "./citation.js";
 
 const VENDOR = "/vendor/pdfjs";
@@ -294,6 +294,12 @@ export class PdfView {
     root.addEventListener("pointerdown", (e) => {
       if (!linkOf(e)) this.hooks.pressed(this);
     });
+    // A click (not the end of a drag-select) on a tinted passage opens that highlight's menu.
+    root.addEventListener("click", (e) => {
+      if (linkOf(e) || !document.getSelection()?.isCollapsed) return;
+      const hit = this.#passageAt(e.clientX, e.clientY);
+      if (hit) this.hooks.passageClicked(this, hit.id, () => (hit.range.startContainer.isConnected && hit.range.getClientRects()[hit.index]) || null);
+    });
     root.addEventListener("scroll", () => this.hooks.scrolled(this), { passive: true });
     // A trackpad pinch (and Ctrl/Cmd + scroll) arrives as a wheel event with a modifier.
     root.addEventListener("wheel", (e) => {
@@ -309,14 +315,20 @@ export class PdfView {
       // Text-layer lines end in hard breaks; rejoin hyphenated words and lines.
       const text = sel.toString().replace(/([\p{L}])-\n(?=[\p{Ll}])/gu, "$1").replace(/\s*\n\s*/g, " ").trim();
       if (text.length < 2) return this.hooks.selection(this, null);
+      const near = this.#textAround(sel.getRangeAt(0));
       this.hooks.selection(this, {
         text,
+        // For looking up a highlighted term: where it appears.
+        context: squish(`${near.before.slice(-300)} ${text} ${near.after.slice(0, 200)}`).slice(0, 600),
+        // For explaining the selection: the text on either side says what its symbols mean.
+        around: composeAround(near),
         // Where the selection is, so a note made from it can highlight the passage later.
         anchor: this.#anchorOf(sel.getRangeAt(0)),
         rectFn: () => {
           const rects = sel.rangeCount ? sel.getRangeAt(0).getClientRects() : [];
           return rects[rects.length - 1] || null;
         },
+        clear: () => sel.removeAllRanges(),
       });
     };
     root.addEventListener("mouseup", () => setTimeout(reportSelection, 0));
@@ -380,11 +392,56 @@ export class PdfView {
 
   // ------------------------------------------------------------ note highlights
 
+  /** The tinted passage under a point of the window, if any: its note, its range, and which line of it. */
+  #passageAt(x, y) {
+    for (const [id, range] of this.noteRanges || []) {
+      if (!range.startContainer.isConnected) continue; // that page's text is not on screen
+      const index = [...range.getClientRects()].findIndex((r) => x >= r.left - 1 && x <= r.right + 1 && y >= r.top - 1 && y <= r.bottom + 1);
+      if (index >= 0) return { id, range, index };
+    }
+    return null;
+  }
+
   #textLayer(pageNumber) {
     return this.viewerEl.querySelector(`.page[data-page-number="${pageNumber}"] .textLayer`);
   }
 
   /** A selection as page numbers and character offsets into each page's text. */
+  /**
+   * The text just before and just after a selection, from the page's text layer and,
+   * when the selection is near the top or bottom of its page, the neighbouring page.
+   */
+  #textAround(range, beforeMax = 1600, afterMax = 1200) {
+    const layerOf = (node) => (node.nodeType === 1 ? node : node.parentElement)?.closest(".textLayer");
+    const startLayer = layerOf(range.startContainer);
+    const endLayer = layerOf(range.endContainer);
+    if (!startLayer || !endLayer) return { before: "", after: "" };
+    // Lines of the text layer are separated by <br>, which carries no text of its own.
+    const read = (r) => {
+      const frag = r.cloneContents();
+      frag.querySelectorAll("br").forEach((br) => br.replaceWith("\n"));
+      return frag.textContent.replace(/([\p{L}])-\n(?=[\p{Ll}])/gu, "$1").replace(/\s+/g, " ").trim();
+    };
+    const whole = (layer) => {
+      if (!layer?.childNodes.length) return ""; // that page's text is not on screen
+      const r = document.createRange();
+      r.selectNodeContents(layer);
+      return read(r);
+    };
+    const pageOf = (layer) => Number(layer.closest(".page")?.dataset.pageNumber);
+
+    const r = document.createRange();
+    r.selectNodeContents(startLayer);
+    r.setEnd(range.startContainer, range.startOffset);
+    let before = read(r);
+    if (before.length < beforeMax) before = `${whole(this.#textLayer(pageOf(startLayer) - 1))} ${before}`;
+    r.selectNodeContents(endLayer);
+    r.setStart(range.endContainer, range.endOffset);
+    let after = read(r);
+    if (after.length < afterMax) after = `${after} ${whole(this.#textLayer(pageOf(endLayer) + 1))}`;
+    return { before: clipStart(before, beforeMax), after: clipEnd(after, afterMax) };
+  }
+
   #anchorOf(range) {
     const point = (node, offset) => {
       const layer = (node.nodeType === 1 ? node : node.parentElement)?.closest(".textLayer");

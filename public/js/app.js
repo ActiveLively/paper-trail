@@ -5,7 +5,7 @@
 // pane to the right of the one it was opened from, so a chain of references
 // reads left to right.
 
-import { h, icon, drag, clamp, truncate, hostOf, noteColor, aiName, setAiName } from "./util.js";
+import { h, icon, drag, clamp, truncate, hostOf, passageColor, aiName, setAiName } from "./util.js";
 import { getStatus, getPaper, recordHistory, openExternal, uploadPdf } from "./api.js";
 import { initHistory } from "./history.js";
 import { renderCitationMap } from "./citemap.js";
@@ -84,7 +84,8 @@ const hooks = {
     hoverCard.pin(key, rectFn, (card) => fillCard(card, view, () => info));
   },
   selection(view, sel) {
-    const found = sel && classifySelection(sel.text, mode);
+    // Text that is too short for the other actions, or selected with summaries off, can still be highlighted.
+    const found = sel && (classifySelection(sel.text, mode) || (sel.anchor ? { kind: "mark", name: "" } : null));
     if (!found) sel = null;
     if (!sel && selectionOwner !== view) return;
     selectionOwner = sel ? view : null;
@@ -108,7 +109,12 @@ const hooks = {
   zoomBy(view, factor, point) {
     view.pane.pinchZoom(factor, view, point);
   },
+  /** A tinted passage (a highlight, or the passage of a note) was clicked. */
+  passageClicked(view, id, rectFn) {
+    notes?.passageClicked(id, rectFn);
+  },
   pressed(view) {
+    selection.closeMenu();
     pressedOutside();
     closeProjectMenu();
     setActive(view?.pane);
@@ -174,7 +180,9 @@ function syncHighlights() {
     const list = roots
       // A position recorded in the PDF means nothing in the web text, and the other way round.
       .filter((n) => n.anchor?.kind === pane.paper.kind && showsPaper(pane, n.paper))
-      .map((n) => ({ id: n.id, anchor: n.anchor, color: noteColor(n.tone) }));
+      // A passage gets one coat of colour. Where a highlight and a note share one, the pen wins.
+      .sort((a, b) => (b.kind === "highlight") - (a.kind === "highlight"))
+      .map((n) => ({ id: n.id, anchor: n.anchor, color: passageColor(n, pane.paper.kind === "pdf" ? "markPdf" : "mark") }));
     for (const view of pane.views) view.setHighlights?.(list);
   }
 }
@@ -683,7 +691,7 @@ function renderMode() {
     extractive: status.extractive.available
       ? "No AI, no tokens. Cards show the paper's abstract; highlighting text picks out its key sentences, word for word."
       : "Not set up. Run `npm run setup:extractive` in the project folder, then reload.",
-    off: "No summaries. Cards show the paper's abstract and nothing is offered for highlighted text.",
+    off: "No summaries. Cards show the paper's abstract and selected text can only be highlighted (or, for a name, looked up as an author).",
   };
   for (const button of modeEl.querySelectorAll("button")) {
     const m = button.dataset.mode;

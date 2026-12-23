@@ -2,10 +2,10 @@
 // "Summarize" button that follows a text selection, and the summary card.
 // Everything is positioned in viewport coordinates inside #overlay.
 
-import { h, clamp, truncate , aiName } from "./util.js";
+import { h, clamp, truncate, aiName, PENS, penOf } from "./util.js";
 import { chatView, stopChat } from "./chat.js";
 import { streamSummary, extractSummary, defineTerm, streamConcept, recordHistory, lookupAuthor, trackAuthor, removeHistory } from "./api.js";
-import { renderRich } from "./math.js";
+import { renderRich, splitLeadEquation } from "./math.js";
 
 const overlay = document.getElementById("overlay");
 const MARGIN = 8;
@@ -200,6 +200,44 @@ function hideSelectionButton() {
   selButton = null;
   selRectFn = null;
   selKeys = {};
+  menuOpen = false;
+}
+
+// ---------------------------------------------------------------- the highlighter
+
+let menuOpen = false; // the bar showing is a clicked highlight's menu, not a selection's actions
+const PEN_KEY = "papertrail.pen";
+const currentPen = () => penOf(localStorage.getItem(PEN_KEY));
+
+/** One dot per pen colour. `onPick` gets the pen's id. */
+export function penDots(onPick, { current = "", verb = "Highlight in" } = {}) {
+  return h("span", { class: "sel-pens", role: "group", "aria-label": "Highlighter colour" }, PENS.map((pen) => h("button", {
+    class: `sel-pen ${pen.id === current ? "current" : ""}`,
+    style: `--pen: ${pen.chip}`,
+    title: `${verb} ${pen.label.toLowerCase()}`,
+    "aria-label": `${verb} ${pen.label.toLowerCase()}`,
+    onclick: (e) => {
+      e.stopPropagation();
+      onPick(pen.id);
+    },
+  })));
+}
+
+/** The highlighter in the selection bar: a button for the pen last used, and a dot per colour. */
+function highlightControls(sel) {
+  const mark = (penId) => {
+    localStorage.setItem(PEN_KEY, penId);
+    hideSelectionButton();
+    sidebar.highlight(sel, penId);
+    // Drop the selection, so the new highlight shows in its own colour.
+    sel.clear?.();
+  };
+  const pen = currentPen();
+  const button = h("button", { class: "sel-action", title: `Highlight this in ${pen.label.toLowerCase()}. It stays on the paper and is listed in your notes (press H)` },
+    h("kbd", { "aria-hidden": "true", style: `background: ${pen.chip}` }, "H"), "Highlight");
+  button.addEventListener("click", () => mark(currentPen().id));
+  selKeys.h = () => mark(currentPen().id);
+  return [button, penDots(mark)];
 }
 
 function placeSelectionButton() {
@@ -241,13 +279,20 @@ function closeSummary({ keepRunning = false } = {}) {
   summary = null;
 }
 
-function openSummary(rect, { text, paperTitle, mode, paper, anchor, context, task = "summarize" }) {
+/**
+ * A highlighted equation that is not LaTeX yet (text copied out of a PDF, where fractions,
+ * subscripts and big brackets are flattened) is rewritten in LaTeX by the AI before it is explained.
+ */
+export const needsLatex = (sel) => sel.kind === "math" && !/\$[^$]+\$/.test(sel.text);
+
+function openSummary(rect, { text, kind, paperTitle, mode, paper, anchor, context, task = "summarize" }) {
   closeSummary();
   const explaining = task === "explain";
   const isExtractive = mode === "extractive" && !explaining;
   const parts = makeCard("summary-card pinned");
   parts.kickerText.textContent = explaining ? "Explanation of your selection" : isExtractive ? "Key sentences from your selection" : "Summary of your selection";
-  const quote = h("div", { class: "summary-quote", html: renderRich(truncate(text, 220)) });
+  // A short selection with a formula in it is quoted whole: cutting through a formula leaves it unreadable.
+  const quote = h("div", { class: "summary-quote", html: renderRich(text.length <= 600 && text.includes("$") ? text : truncate(text, 220)) });
   const waiting = () => h("div", { class: "skeleton" }, h("i"), h("i"), h("i"));
   const out = h("div", { class: "summary-text" }, waiting());
   const note = h("div", { class: "card-note" });
@@ -268,15 +313,30 @@ function openSummary(rect, { text, paperTitle, mode, paper, anchor, context, tas
   parts.actions.append(handoff.button);
 
   let finalText = "";
+  // An explanation of an equation opens with the equation in LaTeX. Show that, typeset,
+  // where the highlighted text was quoted, and the explanation itself below it.
+  let latex = "";
+  const show = (soFar, streaming) => {
+    const { equation, rest } = explaining ? splitLeadEquation(soFar, { partial: streaming }) : { equation: "", rest: soFar };
+    if (equation && equation !== latex) {
+      latex = equation;
+      quote.classList.add("equation");
+      quote.title = `As highlighted: ${truncate(text, 300)}`;
+      quote.innerHTML = renderRich(equation);
+    }
+    if (streaming && !rest.trim()) out.replaceChildren(waiting());
+    else out.innerHTML = renderSummary(rest, streaming);
+  };
   const runClaude = async () => {
-    finalText = await streamSummary({ text, paperTitle, task, context }, (soFar) => {
+    finalText = await streamSummary({ text, paperTitle, task, context, equation: explaining && needsLatex({ kind, text }) }, (soFar) => {
       const shown = soFar.replace(/\n\n\[error\][\s\S]*$/, "");
-      out.innerHTML = renderSummary(shown, true);
+      show(shown, true);
       handoff.update({ text: shown });
     }, abort.signal);
-    out.innerHTML = renderSummary(finalText, false);
+    show(finalText, false);
     note.textContent = `Written by ${aiName()}.`;
-    recordHistory({ type: "highlight", ...paper, quote: explaining ? `Explained: ${text}` : text, summary: finalText, method: "claude" });
+    // The history keeps the readable form of the equation when there is one.
+    recordHistory({ type: "highlight", ...paper, quote: explaining ? `Explained: ${latex || text}` : text, summary: latex ? splitLeadEquation(finalText).rest.trim() : finalText, method: "claude" });
   };
   const runExtractive = async () => {
     const result = await extractSummary({ text }, abort.signal);
@@ -450,6 +510,25 @@ function openConcept(rect, { text, context, about, paperTitle, mode, paper, anch
 const PLACE_KIND = { education: "school", company: "company", government: "government lab", facility: "research facility", nonprofit: "nonprofit", healthcare: "hospital" };
 const placeLine = (p) => [p.name, PLACE_KIND[p.type], p.years].filter(Boolean).join(" · ");
 
+/** How an author profile was arrived at, and how far to trust it. */
+export function authorSourceLine(profile) {
+  const parts = [];
+  if (profile.byNameOnly) {
+    const n = profile.namesakes;
+    parts.push(`Matched by name only${n ? `, and ${n} other ${n === 1 ? "record shares" : "records share"} it` : ""}; this may be a different person.`);
+  } else {
+    parts.push("Matched to this paper's author list.");
+  }
+  if (profile.mixed) {
+    parts.push(`OpenAlex files several people under this record, so only the ${profile.mixed.used} of ${profile.mixed.total} papers that connect to ${profile.byNameOnly ? "its best-known work" : "this paper's co-authors"} were used; newer work may be missing.`);
+  } else if (profile.fromPapers) {
+    parts.push("Places are counted from the affiliations on their papers (via OpenAlex); one seen on a single paper is left out.");
+  } else {
+    parts.push("Places are as OpenAlex lists them, which can lag or be wrong.");
+  }
+  return parts.join(" ");
+}
+
 /** The body of an author profile; also used for the track list in History. */
 export function authorDetails(profile) {
   const stats = [
@@ -457,13 +536,26 @@ export function authorDetails(profile) {
     profile.stats?.citations ? `${profile.stats.citations.toLocaleString()} citations` : null,
     profile.stats?.hIndex ? `h-index ${profile.stats.hIndex}` : null,
   ].filter(Boolean).join(" · ");
+  const now = profile.current;
+  // Places come from papers, so they stop when the papers do.
+  const stale = Boolean(now?.asOf) && now.asOf < new Date().getFullYear() - 2;
   return [
     h("dl", { class: "author-facts" },
-      h("dt", {}, "Now at"), h("dd", {}, profile.current ? placeLine(profile.current) : "Not on record"),
+      profile.onPaper ? [h("dt", { title: "The affiliation recorded for them on the paper you are reading" }, "On this paper"), h("dd", {}, placeLine(profile.onPaper))] : null,
+      h("dt", {}, stale ? "Last seen at" : "Now at"),
+      h("dd", {},
+        now ? placeLine(now) : "Not on record",
+        (profile.also || []).map((p) => h("div", { class: "author-aside", title: "Also named on their recent papers" }, `also ${placeLine(p)}`)),
+        stale && !profile.maybe ? h("div", { class: "author-aside" }, `No papers on record since ${now.asOf}, so they may have moved.`) : null,
+      ),
+      profile.maybe ? [
+        h("dt", { title: "Named on a single newer paper: a move, or a mistake in the record" }, "Possibly now"),
+        h("dd", {}, `${placeLine(profile.maybe)} · one paper`),
+      ] : null,
       profile.previous?.length ? [h("dt", {}, "Before"), h("dd", {}, profile.previous.map((p) => h("div", {}, placeLine(p))))] : null,
       profile.topics?.length ? [h("dt", {}, "Works on"), h("dd", { class: "author-topics" }, profile.topics.map((t) => h("span", { class: "topic" }, t)))] : null,
     ),
-    stats && h("div", { class: "card-meta" }, stats),
+    stats && h("div", { class: "card-meta" }, profile.mixed ? `${stats} (of the papers used)` : stats),
     h("div", { class: "author-links" }, (profile.links || []).map((l) =>
       h("a", { class: `btn ${l.search ? "quiet" : ""}`, href: l.url, target: "_blank", rel: "noopener", title: l.search ? "Opens a search; no profile link is on record" : l.url }, `${l.label} ↗`))),
   ];
@@ -474,68 +566,90 @@ function openAuthor(rect, { name, paperTitle, paper, paperDoi, anchor }) {
   const title = h("h3", { class: "card-title" }, name);
   const body = h("div", {}, waitingLines());
   const note = h("div", { class: "card-note" });
-  card.body.append(title, body, note);
+  const others = h("div", { class: "author-others" });
+  const buttons = h("span", { class: "author-buttons" });
+  card.body.append(title, body, note, others);
   const handoff = sidebarHandoff({ kind: "author", title: name, paper, anchor });
-  card.actions.append(handoff.button);
+  card.actions.append(handoff.button, buttons);
   card.reflow();
 
-  lookupAuthor({ name, paperTitle, arxivId: paper?.arxivId || "", doi: paperDoi || "" })
-    .then((profile) => {
-      if (!card.alive() && !handoff.sent) return;
-      if (!profile.found) {
-        const message = `No author record was found for “${name}”.`;
-        body.replaceChildren(h("p", { class: "summary-error" }, message));
-        handoff.finish({ error: message });
-        return;
-      }
-      title.textContent = profile.name;
-      body.replaceChildren(...authorDetails(profile).flat().filter(Boolean));
-      note.classList.toggle("warn", profile.byNameOnly);
-      note.textContent = profile.byNameOnly
-        ? `Matched by name only${profile.namesakes ? `, and ${profile.namesakes} other ${profile.namesakes === 1 ? "author shares" : "authors share"} it` : ""}; this may be a different person. From OpenAlex.`
-        : "Matched to this paper's author list. Affiliations are from OpenAlex, which infers them from papers and can lag.";
-
-      let tracked = profile.tracked;
-      const trackBtn = h("button", { class: "btn primary" });
-      const paint = () => {
-        trackBtn.textContent = tracked ? "Tracked ✓" : "Track author";
-        trackBtn.title = tracked ? "Click to stop tracking" : "Add to your track list (History → Authors)";
-        trackBtn.classList.toggle("primary", !tracked);
-      };
-      trackBtn.addEventListener("click", async () => {
-        trackBtn.disabled = true;
-        try {
-          if (tracked) await removeHistory("author", profile.id);
-          else await trackAuthor({ ...profile, seenIn: paperTitle });
-          tracked = !tracked;
-          profile.tracked = tracked;
-          document.dispatchEvent(new CustomEvent("papertrail:history-changed"));
-        } finally {
-          trackBtn.disabled = false;
-          paint();
+  let asked = 0;
+  /** Look the name up; `authorId` picks one particular record among the people who share it. */
+  const load = (authorId) => {
+    const turn = ++asked;
+    if (authorId) {
+      body.replaceChildren(...[waitingLines()].flat());
+      others.replaceChildren();
+      buttons.replaceChildren();
+      card.reflow();
+    }
+    const current = () => turn === asked && (card.alive() || handoff.sent);
+    lookupAuthor({ name, paperTitle, arxivId: paper?.arxivId || "", doi: paperDoi || "", ...(authorId ? { authorId } : {}) })
+      .then((profile) => {
+        if (!current()) return;
+        if (!profile.found) {
+          const message = `No author record was found for “${name}”.`;
+          body.replaceChildren(h("p", { class: "summary-error" }, message));
+          handoff.finish({ error: message });
+          return;
         }
-      });
-      paint();
-      handoff.finish({ title: profile.name, profile, sourceLine: note.textContent });
-      card.actions.append(
-        trackBtn,
-        h("button", { class: "btn", onclick: () => {
-          closeSummary();
-          document.dispatchEvent(new CustomEvent("papertrail:search", { detail: profile.name }));
-        } }, "Find their papers"),
-      );
-    })
-    .catch((err) => {
-      if (card.alive()) body.replaceChildren(h("p", { class: "summary-error" }, err.message));
-      if (!card.abort.signal.aborted) handoff.finish({ error: err.message });
-    })
-    .finally(card.reflow);
+        title.textContent = profile.name;
+        body.replaceChildren(...authorDetails(profile).flat().filter(Boolean));
+        note.classList.toggle("warn", Boolean(profile.byNameOnly || profile.mixed));
+        note.textContent = authorSourceLine(profile);
+
+        // A name alone is a guess: show who else it could be.
+        others.replaceChildren(...(profile.byNameOnly && profile.others?.length ? [
+          h("div", { class: "author-others-title" }, "Not them? Others with this name:"),
+          ...profile.others.map((o) => h("button", { class: "author-other", title: "Show this person instead", onclick: () => load(o.id) },
+            h("b", {}, o.name),
+            h("span", {}, [o.place, o.topic, o.works ? `${o.works.toLocaleString()} papers` : null].filter(Boolean).join(" · ") || "No details on record"))),
+        ] : []));
+
+        let tracked = profile.tracked;
+        const trackBtn = h("button", { class: "btn primary" });
+        const paint = () => {
+          trackBtn.textContent = tracked ? "Tracked ✓" : "Track author";
+          trackBtn.title = tracked ? "Click to stop tracking" : "Add to your track list (History → Authors)";
+          trackBtn.classList.toggle("primary", !tracked);
+        };
+        trackBtn.addEventListener("click", async () => {
+          trackBtn.disabled = true;
+          try {
+            if (tracked) await removeHistory("author", profile.id);
+            else await trackAuthor({ ...profile, seenIn: paperTitle });
+            tracked = !tracked;
+            profile.tracked = tracked;
+            document.dispatchEvent(new CustomEvent("papertrail:history-changed"));
+          } finally {
+            trackBtn.disabled = false;
+            paint();
+          }
+        });
+        paint();
+        handoff.finish({ title: profile.name, profile, sourceLine: note.textContent, error: "" });
+        buttons.replaceChildren(
+          trackBtn,
+          h("button", { class: "btn", onclick: () => {
+            closeSummary();
+            document.dispatchEvent(new CustomEvent("papertrail:search", { detail: profile.name }));
+          } }, "Find their papers"),
+        );
+      })
+      .catch((err) => {
+        if (turn !== asked) return;
+        if (card.alive()) body.replaceChildren(h("p", { class: "summary-error" }, err.message));
+        if (!card.abort.signal.aborted) handoff.finish({ error: err.message });
+      })
+      .finally(() => turn === asked && card.reflow());
+  };
+  load();
 }
 
 /** A chat about the highlighted text, in a floating card that can be sent to the sidebar. */
-function openChat(rect, { text, context, paperTitle, paper, anchor }) {
+function openChat(rect, { text, context, around, paperTitle, paper, anchor }) {
   const card = openSlotCard(rect, `Chat with ${aiName()} about your selection`);
-  const chat = { kind: "chat", title: truncate(text, 70), quote: text, context: context || "", paperTitle, paper, anchor, messages: [] };
+  const chat = { kind: "chat", title: truncate(text, 70), quote: text, context: around || context || "", paperTitle, paper, anchor, messages: [] };
   const scroller = card.el.querySelector(".card-scroll");
   const view = chatView(chat, {
     renderText: renderSummary,
@@ -563,7 +677,8 @@ function openChat(rect, { text, context, paperTitle, paper, anchor }) {
 }
 
 /** Explain a passage or an equation: the same card as a summary, asked to unpack instead of shorten. */
-const openExplanation = (rect, sel) => openSummary(rect, { ...sel, task: "explain" });
+// An explanation is given the wider surroundings of the highlight, so it can say what each symbol means.
+const openExplanation = (rect, sel) => openSummary(rect, { ...sel, context: sel.around || sel.context, task: "explain" });
 
 export const selection = {
   /**
@@ -600,7 +715,10 @@ export const selection = {
     const chatAction = () => action("Ask", `Ask ${aiName()} about the highlighted text, in a chat that keeps it as context`, openChat, "c", "chat");
     const authorAction = () => action("Author", "Who this is: where they work, what they work on, and links (no AI)", openAuthor, "a", "author");
     // A name in the paper's author list is a person; elsewhere a name-like phrase could be either.
-    const actions = sel.name
+    // Text in a paper can always be highlighted; the other actions depend on what was selected.
+    const canMark = Boolean(sidebar && sel.anchor && !sel.parentNote);
+    const actions = sel.kind === "mark" ? []
+      : sel.name
       ? (sel.inAuthors || sel.mode === "off" ? [authorAction()] : [authorAction(), ...termActions()])
       : sel.kind === "term" ? termActions()
       // An equation: there is nothing to shorten, so the offer is to explain it.
@@ -611,6 +729,8 @@ export const selection = {
           explainAction("Unpack it: what the highlighted text means, step by step, with its jargon, symbols and skipped steps spelled out (usually longer than the text)"),
           chatAction(),
         ];
+    if (canMark) actions.push(...highlightControls(sel));
+    if (!actions.length) return;
     selButton = h("div", { class: "sel-actions" }, actions);
     // Keep the selection alive while a button is pressed.
     selButton.addEventListener("mousedown", (e) => e.preventDefault());
@@ -619,6 +739,21 @@ export const selection = {
   },
   reposition: placeSelectionButton,
   closeSummary,
+  /**
+   * A small bar of controls beside a place in the paper that is not a selection
+   * (a highlight that was clicked). It closes on Escape or a press anywhere else.
+   */
+  menu(rectFn, nodes) {
+    hideSelectionButton();
+    selRectFn = rectFn;
+    selButton = h("div", { class: "sel-actions" }, nodes);
+    menuOpen = true;
+    overlay.append(selButton);
+    placeSelectionButton();
+  },
+  closeMenu() {
+    if (menuOpen) hideSelectionButton();
+  },
   /**
    * A key was pressed while text is highlighted: D define, S summarize, A author, E explain, C chat.
    * @returns {boolean} whether the key ran an action
@@ -656,6 +791,7 @@ export function escapePressed() {
 
 document.addEventListener("pointerdown", (e) => {
   if (!e.target.closest?.(".card, .sel-actions")) pressedOutside();
+  if (menuOpen && !e.target.closest?.(".sel-actions")) hideSelectionButton();
 });
 document.addEventListener("keydown", (e) => (e.key === "Escape" ? escapePressed() : highlightShortcut(e)));
 window.addEventListener("resize", () => {

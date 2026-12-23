@@ -153,8 +153,8 @@ export function initHistory(app) {
         h("button", { class: "hist-remove", title: "Stop tracking", "aria-label": "Stop tracking this author", onclick: () => update(removeHistory("author", author.id)) }, "×"),
       ),
       ...authorDetails(author).flat().filter(Boolean),
-      h("div", { class: `card-note ${author.byNameOnly ? "warn" : ""}` },
-        [author.byNameOnly ? "Matched by name only; may be a different person" : null, author.seenIn ? `added from “${truncate(author.seenIn, 50)}”` : null, timeAgo(author.addedAt)].filter(Boolean).join(" · ")),
+      h("div", { class: `card-note ${author.byNameOnly || author.mixed ? "warn" : ""}` },
+        [author.byNameOnly ? "Matched by name only; may be a different person" : null, author.mixed ? "from a record that mixes several people" : null, author.seenIn ? `added from “${truncate(author.seenIn, 50)}”` : null, timeAgo(author.addedAt)].filter(Boolean).join(" · ")),
       h("div", { class: "hist-actions" }, loadPapers("recent", "Latest papers"), loadPapers("cited", "Most cited")),
       papers,
     );

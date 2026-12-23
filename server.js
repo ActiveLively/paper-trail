@@ -29,6 +29,8 @@ const KATEX_DIR = path.join(here, "node_modules", "katex", "dist");
 const CACHE_FILE = path.join(here, ".cache", "lookups.json");
 const PORT = Number(process.env.PORT) || 4173;
 const HOST = "127.0.0.1";
+// Text around a highlight (before, after, and where its symbols are defined), for explanations and chat.
+const MAX_CONTEXT_CHARS = 6000;
 const MAX_SELECTION_CHARS = 400_000;
 
 const MIME = {
@@ -331,10 +333,12 @@ const routes = {
       arxivId: String(body.arxivId || "").replace(/v\d+$/i, "").slice(0, 40),
       doi: String(body.doi || "").slice(0, 200),
     };
+    // One particular record, picked from the list of people who share the name.
+    if (/^A\d{1,15}$/.test(String(body.authorId || ""))) input.authorId = String(body.authorId);
     if (input.name.length < 3) return sendJson(res, 400, { error: "Highlight an author's name." });
     try {
-      // "author2": profiles saved before LinkedIn and Wikidata links were added are not reused.
-      const profile = await cached("author2", input, () => lookupAuthor(input), { keep: (p) => p.found });
+      // "author3": profiles saved before places were counted from the author's own papers are not reused.
+      const profile = await cached("author3", input, () => lookupAuthor(input), { keep: (p) => p.found });
       sendJson(res, 200, { ...profile, tracked: getHistory().authors.some((a) => a.id === profile.id) });
     } catch (err) {
       console.error("[author]", err.message);
@@ -415,7 +419,7 @@ const routes = {
         passage,
         messages,
         paperTitle: String(body.paperTitle || "").slice(0, 400),
-        context: String(body.context || "").slice(0, 1200),
+        context: String(body.context || "").slice(0, MAX_CONTEXT_CHARS),
       }, (delta) => res.write(delta), abort.signal);
     } catch (err) {
       if (!abort.signal.aborted) {
@@ -472,7 +476,14 @@ const routes = {
     });
     res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
     try {
-      await summarize({ text, task, paperTitle: String(body.paperTitle || "").slice(0, 400), context: String(body.context || "").slice(0, 1200) }, (delta) => res.write(delta), abort.signal);
+      await summarize({
+        text,
+        task,
+        paperTitle: String(body.paperTitle || "").slice(0, 400),
+        context: String(body.context || "").slice(0, MAX_CONTEXT_CHARS),
+        // The highlight is an equation that is not LaTeX yet (copied out of a PDF): rewrite it first.
+        equation: task === "explain" && body.equation === true,
+      }, (delta) => res.write(delta), abort.signal);
     } catch (err) {
       if (!abort.signal.aborted) {
         console.error("[summarize]", err.message);

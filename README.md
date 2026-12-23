@@ -43,6 +43,14 @@ It creates a `.venv` folder in the project and installs [sumy](https://github.co
 - **A word or term** (up to eight words): *Define*, or *Explain + related papers*, which explains the concept and lists papers about it that you can open beside the one you're reading.
 - **An author's name**: *Author* shows where they are now, where they were before (marked school or company), what they work on, their paper and citation counts, and links to their Google Scholar, homepage, Twitter, LinkedIn and GitHub where those are on record. *Track author* adds them to your track list, and *Find their papers* searches for their work. This uses no AI and works with Summaries off.
 
+  The places are worked out from the affiliations printed on the author's own papers, and the card says how sure it is:
+  - *On this paper* is the affiliation recorded for them on the paper you are reading.
+  - *Now at* becomes *Last seen at* when their newest papers are more than two years old, since someone who has stopped publishing may have moved.
+  - *Possibly now* is a place named on a single newer paper: a move, or a mistake in the record.
+  - *Before* lists only places that were their main affiliation for a while. A place named on one or two papers among many is left out, because it is usually a co-author's.
+  - When the database has filed several people with the same name as one author, only the papers connected to this paper's co-authors are used, and the card says so. Their newest work can be missing in that case.
+  - A name that isn't on the paper's author list (one from the references, say) can only be matched by name. The card then lists the other people with that name, and clicking one shows them instead.
+
 Math in summaries, definitions and reference cards is typeset (with KaTeX) rather than shown as raw LaTeX.
 
 **Highlight actions in full.** Each button shows its shortcut key, which works while text is highlighted:
@@ -54,6 +62,13 @@ Math in summaries, definitions and reference cards is typeset (with KaTeX) rathe
 | `D` | Define | A short term, defined as the paper uses it. |
 | `C` | Ask | A chat about the highlighted text. The passage stays as context for every question. *Continue in Claude ↗* opens the same passage and question on the AI's own site. |
 | `A` | Author | Who a highlighted name is. |
+| `H` | Highlight | Marks the text in a pen colour, like a highlighter. Uses no AI and works with Summaries off. |
+
+**Highlighter.** Select any text in a paper and press `H`, or click a colour dot (yellow, green, blue, pink) next to the *Highlight* button; `H` reuses the last colour. The mark stays on the paper, comes back when you reopen it, and is listed in the notes sidebar under that paper. Click a highlight in the paper for a small menu: change its colour, add a comment (kept with the highlight in the sidebar), or remove it. A highlight belongs to the view it was made in: one made in *PDF pages* shows in PDF pages, one made in *Web text* shows in web text.
+
+**What an equation's variables mean.** *Explain* and *Ask* send the AI more than the highlight: about 1,600 characters of the text before it and 1,200 after it (the "where ..." that follows an equation usually defines its symbols). In the web-text view they also send up to eight sentences from elsewhere in the paper that mention the same symbols, preferring the one where a symbol is given a value or a definition (`d_model = 512`, "where ε_θ is ..."). The explanation of an equation starts with a list of every symbol and what it stands for in this paper; a symbol that none of that text defines gets its usual meaning, marked "(not defined in the text shown)". In the PDF view only the neighbouring text is sent, because a PDF's formulas carry no markup to match symbols by.
+
+**Equations shown as equations.** Text selected in a PDF keeps an equation's characters but not its layout (`Attention(Q, K, V ) = softmax( QKT √dk )V`). When you explain such an equation, the AI first rewrites it in LaTeX from the selected text and its surroundings, and the card shows that typeset where it would otherwise quote the raw selection; hover it to see the text as highlighted. The same goes for the note if you send it to the sidebar. In the web-text view the selection already carries LaTeX, so it is typeset as it is.
 
 Results open in a floating card. **Send to sidebar** on the card moves the result to the notes sidebar; it works while the result is still loading, and the request carries on there.
 
@@ -134,13 +149,13 @@ npm run benchmark
 
 That makes real Claude calls (about 18), so it uses tokens. The tooltip on the **Claude** setting also shows a running total of calls and tokens since the server started.
 
-`npm test` checks that each feature's average time stays under a budget. By default it only runs the local no-AI summarizer; add `RUN_NETWORK_TESTS=1` for the web lookups and `RUN_CLAUDE_TESTS=1` for the Claude features (which uses tokens).
+`npm test` checks that each feature's average time stays under a budget, and that author profiles are worked out correctly from made-up lists of papers. By default it only runs the local no-AI summarizer; add `RUN_NETWORK_TESTS=1` for the web lookups and `RUN_CLAUDE_TESTS=1` for the Claude features (which uses tokens).
 
 ## Where the information comes from
 
 - Search results, titles, authors and abstracts: arXiv, Crossref, and (when they aren't rate-limiting) Semantic Scholar and OpenAlex. Without a key OpenAlex allows roughly a hundred searches a day, so it is only asked when you press Enter. Only citation text, titles, search terms and paper IDs are sent to them.
 - No-AI definitions and explanations: Wiktionary and Wikipedia. Only the highlighted term is sent.
-- Author profiles: OpenAlex for affiliations, topics and counts. Profile links (Google Scholar, homepage, Twitter, LinkedIn, GitHub) come from the author's own ORCID record and from their Wikidata entry, and only when that entry carries the same ORCID, so a namesake's profiles are never shown. OpenAlex infers affiliations from papers, so they can lag or be wrong. When no Google Scholar, LinkedIn or homepage link is on record the card offers a search instead, drawn with a dashed border. Without a key OpenAlex allows roughly a hundred lookups a day.
+- Author profiles: OpenAlex for the author's papers, topics and counts. Profile links (Google Scholar, homepage, Twitter, LinkedIn, GitHub) come from the author's own ORCID record and from their Wikidata entry, and only when that entry carries the same ORCID, so a namesake's profiles are never shown. OpenAlex builds its author records by machine: a co-author's institution is sometimes attached to the wrong person, and people who share a name are sometimes merged. Paper Trail filters for both (see *An author's name* above) but cannot catch every case, and a profile is only as current as the author's latest paper. When no Google Scholar, LinkedIn or homepage link is on record the card offers a search instead, drawn with a dashed border. Each profile takes a handful of requests; without a key, OpenAlex's free daily allowance is shared by everyone on your network, and setting `OPENALEX_API_KEY` gives you your own.
 - Nicknames, written summaries, definitions and topic titles: Claude, when **Summaries** is set to Claude. When no abstract could be found a card says its summary is from memory, which is worth double-checking.
 
 ## What is stored, and where

@@ -92,3 +92,53 @@ export const aiName = () => currentAi;
 export const setAiName = (name) => {
   currentAi = name || "Claude";
 };
+
+/** The last `max` characters of a text, without leaving half a word or half a formula at the cut. */
+export function clipStart(text, max) {
+  text = String(text ?? "").trim();
+  if (text.length <= max) return text;
+  let cut = text.slice(-max).replace(/^\S*\s+/, "");
+  if ((cut.match(/\$/g) || []).length % 2) cut = cut.slice(cut.indexOf("$") + 1).trimStart();
+  return `… ${cut}`;
+}
+
+/** The first `max` characters of a text, without leaving half a word or half a formula at the cut. */
+export function clipEnd(text, max) {
+  text = String(text ?? "").trim();
+  if (text.length <= max) return text;
+  let cut = text.slice(0, max).replace(/\s+\S*$/, "");
+  if ((cut.match(/\$/g) || []).length % 2) cut = cut.slice(0, cut.lastIndexOf("$")).trimEnd();
+  return `${cut} …`;
+}
+
+/**
+ * What surrounds a highlight, written out for the AI: the text before it, the text
+ * after it, and sentences from elsewhere in the paper that mention its symbols.
+ * This is what lets an explanation say what each variable of an equation means.
+ */
+export function composeAround({ before = "", after = "", elsewhere = [] }) {
+  const parts = [];
+  if (before) parts.push(`Text before the highlight:\n${before}`);
+  if (after) parts.push(`Text after the highlight:\n${after}`);
+  if (elsewhere.length) parts.push(`Elsewhere in the paper, sentences that mention the same symbols:\n${elsewhere.map((line) => `- ${line}`).join("\n")}`);
+  return parts.join("\n\n");
+}
+
+/**
+ * Highlighter pens. `mark` is the tint painted over the paper's text (`markPdf` is lighter,
+ * because neighbouring lines of a PDF overlap and double it), `chip` the colour of the
+ * pen's button, `solid` the stripe on the highlight's note.
+ */
+export const PENS = [
+  { id: "yellow", label: "Yellow", mark: "rgb(255 214 10 / 0.42)", markPdf: "rgb(255 214 10 / 0.3)", chip: "#ffd60a", solid: "#d9a400" },
+  { id: "green", label: "Green", mark: "rgb(74 222 128 / 0.4)", markPdf: "rgb(74 222 128 / 0.28)", chip: "#6ee7a0", solid: "#2f9e58" },
+  { id: "blue", label: "Blue", mark: "rgb(96 165 250 / 0.38)", markPdf: "rgb(96 165 250 / 0.27)", chip: "#93c5fd", solid: "#3b7fd9" },
+  { id: "pink", label: "Pink", mark: "rgb(244 114 182 / 0.36)", markPdf: "rgb(244 114 182 / 0.26)", chip: "#f9a8d4", solid: "#d6468f" },
+];
+export const penOf = (id) => PENS.find((pen) => pen.id === id) || PENS[0];
+
+/** The colour of a note's passage in the paper: its pen for a highlight, otherwise one worked out from its number. */
+export function passageColor(note, use = "mark") {
+  if (note?.kind === "highlight") return penOf(note.color)[use] || penOf(note.color).mark;
+  return noteColor(note?.tone, use === "solid" ? "solid" : "mark");
+}

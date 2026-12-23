@@ -4,7 +4,7 @@
 // can't collide with the app's. Scripts never run: they are removed, and the
 // iframe carries a Content-Security-Policy that blocks them anyway.
 
-import { h, squish, truncate } from "./util.js";
+import { h, squish, truncate, clipStart, clipEnd, composeAround } from "./util.js";
 import { guessTitle, stripLabel } from "./citation.js";
 
 const CSP = "default-src 'none'; img-src * data: blob:; media-src *; style-src * 'unsafe-inline'; font-src * data:";
@@ -152,6 +152,140 @@ function selectionText(range) {
   return frag.textContent.replace(/[ \t ]+/g, " ").replace(/\s*\n\s*/g, "\n").trim();
 }
 
+/** The furthest node on one side of `from` that is needed to cover `want` characters of text. */
+function reach(from, side, want) {
+  const body = from.ownerDocument.body;
+  let edge = null;
+  let got = 0;
+  for (let node = from; node && node !== body && got < want; node = node.parentNode) {
+    for (let sib = node[side]; sib && got < want; sib = sib[side]) {
+      got += sib.textContent.length;
+      edge = sib;
+    }
+  }
+  return edge;
+}
+
+/** The text just before and just after a selection, math as TeX. */
+function textAround(range, beforeMax = 1600, afterMax = 1200) {
+  const doc = range.startContainer.ownerDocument;
+  const { startContainer, startOffset, endContainer, endOffset } = range;
+  // MathML carries its TeX twice (drawn and as an annotation), so ask for more than is kept.
+  const first = reach(startContainer, "previousSibling", beforeMax * 2);
+  const last = reach(endContainer, "nextSibling", afterMax * 2);
+  const before = doc.createRange();
+  if (first) before.setStartBefore(first);
+  else before.setStart(startContainer, 0);
+  before.setEnd(startContainer, startOffset);
+  const after = doc.createRange();
+  after.setStart(endContainer, endOffset);
+  if (last) after.setEndAfter(last);
+  else after.setEnd(endContainer, endContainer.nodeType === 3 ? endContainer.length : endContainer.childNodes.length);
+  return { before: clipStart(selectionText(before), beforeMax), after: clipEnd(selectionText(after), afterMax) };
+}
+
+/** TeX with spacing and styling removed, so two spellings of one symbol compare equal. */
+const bareTex = (tex) => String(tex || "").replace(/\\(displaystyle|textstyle|scriptstyle|left|right|[,;:! ])/g, "").replace(/\s+/g, "");
+
+const GREEK = /^\\(alpha|beta|gamma|delta|epsilon|varepsilon|zeta|eta|theta|vartheta|iota|kappa|lambda|mu|nu|xi|pi|rho|sigma|tau|upsilon|phi|varphi|chi|psi|omega|Gamma|Delta|Theta|Lambda|Xi|Pi|Sigma|Upsilon|Phi|Psi|Omega|ell)$/;
+
+/** Whether `symbol` appears in a formula as a symbol of its own (not as part of a longer name). */
+function formulaUses(formula, symbol) {
+  for (let i = formula.indexOf(symbol); i >= 0; i = formula.indexOf(symbol, i + 1)) {
+    const prev = formula[i - 1] || "";
+    const next = formula[i + symbol.length] || "";
+    if (/^[A-Za-z]/.test(symbol) && /[A-Za-z\\]/.test(prev)) continue; // inside a word or a command
+    if (/[A-Za-z]$/.test(symbol) && /[A-Za-z]/.test(next)) continue;
+    if (next === "_") continue; // x_i is a different variable from x
+    return true;
+  }
+  return false;
+}
+
+/** Sentences of a block of text; abbreviations such as "i.e." and "Fig." do not end one. */
+function sentencesOf(text) {
+  const out = [];
+  for (const piece of text.split(/(?<=[.!?])\s+(?=[\p{Lu}$\\(\[])/u)) {
+    if (out.length && /\b(e\.g|i\.e|Fig|Figs|Eq|Eqs|Sec|Tab|et al|resp|cf|vs|w\.r\.t)\.$/.test(out[out.length - 1])) out[out.length - 1] += ` ${piece}`;
+    else out.push(piece);
+  }
+  return out;
+}
+
+const DEFINING = /\b(where|denot(e|es|ed|ing)|let|is the|are the|be the|is a|are a|represents?|defined? (as|by|to)|refers? to|stands? for|dimension(s|ality)?|number of|we (use|write|call|set)|called|namely|given by|corresponds? to|size)\b/i;
+
+/**
+ * Sentences from elsewhere in the paper that mention the symbols of the selected math,
+ * preferring the one that defines each symbol ("where $d_k$ is the dimension of ...").
+ * Papers usually define a variable once, often sections before the equation that uses it.
+ * @param shown  text the AI is already given; sentences inside it are not repeated
+ */
+function symbolMentions(range, shown) {
+  const doc = range.startContainer.ownerDocument;
+  const common = range.commonAncestorContainer;
+  const within = (common.nodeType === 1 ? common : common.parentElement)?.closest("math");
+  const all = [...doc.querySelectorAll("math")];
+  const selected = within ? [within] : all.filter((m) => range.intersectsNode(m));
+  const formula = selected.map((m) => bareTex(m.getAttribute("alttext"))).join(" ");
+  if (!formula) return [];
+
+  // Short formulas elsewhere in the paper that name a symbol of the selected one, in reading order:
+  // the symbol on its own, or being given a value or a type ("d = 512", "\bar\alpha_t := ...", "x \in R^n").
+  const ASSIGN = /=|:=|\\(coloneqq|coloneq|triangleq|doteq|equiv|leftarrow|gets|in|sim|subset|subseteq)(?![A-Za-z])/;
+  const NOT_PROSE = ".ltx_bibliography, .ltx_bibitem, [role='doc-bibliography'], .ltx_tabular, figure.ltx_table, table:not(.ltx_equation):not(.ltx_equationgroup):not(.ltx_eqn_table)";
+  const chosen = new Set(selected);
+  const mentions = new Map();
+  for (const m of all) {
+    if (chosen.has(m)) continue;
+    const tex = bareTex(m.getAttribute("alttext"));
+    if (!tex || tex.length > 160) continue;
+    let cut = tex.search(ASSIGN);
+    // An "=" inside braces (the i=1 of a sum) is not the formula being given a value.
+    if (cut > 0 && tex.slice(0, cut).split("{").length !== tex.slice(0, cut).split("}").length) cut = -1;
+    if (cut < 0 && tex.length > 90) continue;
+    const symbol = cut > 0 ? tex.slice(0, cut) : tex;
+    if (symbol.length > 40 || !/[A-Za-z]/.test(symbol)) continue;
+    if (/^\\[A-Za-z]+$/.test(symbol) && !GREEK.test(symbol)) continue; // an operator such as \times
+    let places = mentions.get(symbol);
+    if (!places) {
+      if (mentions.size >= 16 || !formulaUses(formula, symbol) || m.closest(NOT_PROSE)) continue;
+      mentions.set(symbol, (places = []));
+    } else if (m.closest(NOT_PROSE)) {
+      continue;
+    }
+    if (cut > 0 || places.length < 8) places.push({ m, tex, assigned: cut > 0 });
+  }
+
+  const blockText = new Map();
+  const textOf = (block) => {
+    if (!blockText.has(block)) {
+      const r = doc.createRange();
+      r.selectNodeContents(block);
+      blockText.set(block, selectionText(r));
+    }
+    return blockText.get(block);
+  };
+  const already = bareTex(shown);
+  const picked = [];
+  for (const places of mentions.values()) {
+    // Best first: the symbol being assigned, then a sentence worded as a definition, then its first use.
+    let best = null;
+    for (const { m, tex, assigned } of places) {
+      const block = m.closest("p, li, figcaption, td, dd, blockquote, div");
+      if (!block) continue;
+      const sentence = sentencesOf(textOf(block)).find((line) => bareTex(line).includes(`$${tex}$`));
+      if (!sentence || sentence.length < 12 || sentence.length > 700) continue; // too long to be a sentence
+      const rank = assigned ? 2 : DEFINING.test(sentence) ? 1 : 0;
+      if (!best || rank > best.rank) best = { sentence, rank };
+      if (rank === 2) break;
+    }
+    if (!best || already.includes(bareTex(best.sentence)) || picked.includes(best.sentence)) continue;
+    picked.push(best.sentence);
+    if (picked.length >= 8) break;
+  }
+  return picked.map((s) => truncate(s.replace(/\s*\n\s*/g, " "), 320));
+}
+
 export class HtmlView {
   /**
    * @param prepared from prepareHtml()
@@ -211,7 +345,12 @@ export class HtmlView {
     });
     doc.addEventListener("click", (e) => {
       const a = linkOf(e);
-      if (!a) return;
+      if (!a) {
+        // A click (not the end of a drag-select) on a tinted passage opens that highlight's menu.
+        const hit = this.win.getSelection()?.isCollapsed ? this.#passageAt(e.clientX, e.clientY) : null;
+        if (hit) this.hooks.passageClicked(this, hit.id, () => this.#toTop(hit.range.getClientRects()[hit.index] || hit.range.getBoundingClientRect()));
+        return;
+      }
       e.preventDefault();
       this.hooks.linkClick(this, a, this.#rectFn(a, e.clientX, e.clientY), () => this.#describe(a));
     });
@@ -249,10 +388,13 @@ export class HtmlView {
       const text = selectionText(range);
       if (text.length < 2) return this.hooks.selection(this, null);
       const block = (range.startContainer.nodeType === 1 ? range.startContainer : range.startContainer.parentElement)?.closest("p, li, td, figcaption, div");
+      // For explaining the selection: the text on either side, and where its symbols are defined.
+      const near = textAround(range);
       this.hooks.selection(this, {
         text,
         // For looking up a highlighted term: where it appears, and what the paper is about.
         context: squish(block?.textContent).slice(0, 500),
+        around: composeAround({ ...near, elsewhere: text.length <= 3000 ? symbolMentions(range, `${near.before} ${text} ${near.after}`) : [] }),
         about: squish(doc.querySelector(".ltx_abstract, #abstract, .abstract, [class*='abstract' i]")?.textContent).slice(0, 600),
         // Where the selection is, so a note made from it can highlight the passage later.
         anchor: { kind: "html", start: this.#locate(range.startContainer, range.startOffset), end: this.#locate(range.endContainer, range.endOffset) },
@@ -263,6 +405,7 @@ export class HtmlView {
           const last = rects[rects.length - 1];
           return last ? this.#toTop(last) : null;
         },
+        clear: () => sel.removeAllRanges(),
       });
     };
     doc.addEventListener("mouseup", () => setTimeout(reportSelection, 0));
@@ -361,6 +504,15 @@ export class HtmlView {
   }
 
   // ------------------------------------------------------------ note highlights
+
+  /** The tinted passage under a point of the page, if any: its note, its range, and which line of it. */
+  #passageAt(x, y) {
+    for (const [id, range] of this.noteRanges || []) {
+      const index = [...range.getClientRects()].findIndex((r) => x >= r.left - 1 && x <= r.right + 1 && y >= r.top - 1 && y <= r.bottom + 1);
+      if (index >= 0) return { id, range, index };
+    }
+    return null;
+  }
 
   /**
    * A position in the text, as something that can be found again after a reload:
